@@ -1,0 +1,258 @@
+import express, { Router } from "express";
+import { collection, storeKind } from "../store/index.js";
+import { publicUser, requireAdmin } from "../auth.js";
+import { syncProducts } from "../store/seed.js";
+import { invalidateIndex } from "../ai/retriever.js";
+import { audit, diff, labelOf } from "../audit.js";
+import { ALLOWED_TYPES, saveUpload } from "../uploads.js";
+
+// Everything here is behind requireAdmin (session + allow-listed email). Non-admins get 404s.
+const router = Router();
+router.use("/admin", requireAdmin);
+
+const fail = (status, message) => Object.assign(new Error(message), { status });
+const strip = ({ _id, createdAt, updatedAt, ...rest }) => rest;
+const pick = (doc, keys) => Object.fromEntries(keys.map((k) => [k, doc?.[k]]));
+
+const ORDER_STATUSES = ["pending_payment", "paid", "processing", "shipped", "delivered", "cancelled", "refunded"];
+const REVENUE_STATUSES = new Set(["paid", "processing", "shipped", "delivered"]);
+
+// ---------- dashboard ----------
+
+router.get("/admin/stats", async (_req, res) => {
+  const [orders, users, products] = await Promise.all([collection("orders").find({}), collection("users").find({}), collection("products").find({})]);
+  const paid = orders.filter((o) => REVENUE_STATUSES.has(o.status));
+  const days = [...Array(14)].map((_, i) => {
+    const d = new Date(Date.now() - (13 - i) * 86400000).toISOString().slice(0, 10);
+    const dayOrders = paid.filter((o) => o.createdAt.slice(0, 10) === d);
+    return { date: d, revenue: dayOrders.reduce((s, o) => s + o.total, 0), orders: dayOrders.length };
+  });
+  const sold = new Map();
+  for (const o of paid) for (const l of o.items) sold.set(l.name, (sold.get(l.name) ?? 0) + l.quantity);
+  res.json({
+    store: storeKind(),
+    revenue: paid.reduce((s, o) => s + o.total, 0),
+    orders: orders.length,
+    pendingOrders: orders.filter((o) => ["pending_payment", "paid", "processing"].includes(o.status)).length,
+    customers: users.length,
+    averageOrder: paid.length ? Math.round(paid.reduce((s, o) => s + o.total, 0) / paid.length) : 0,
+    lowStock: products
+      .flatMap((p) => p.variants.map((v) => ({ slug: p.slug, name: p.name, label: v.label, stock: v.stock })))
+      .filter((v) => v.stock < 20)
+      .sort((a, b) => a.stock - b.stock),
+    topProducts: [...sold.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([name, quantity]) => ({ name, quantity })),
+    daily: days,
+    recentOrders: orders.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)).slice(0, 6),
+  });
+});
+
+// ---------- orders ----------
+
+router.get("/admin/orders", async (req, res) => {
+  const { status, q } = req.query;
+  const needle = String(q ?? "").toLowerCase();
+  const orders = (await collection("orders").find(status ? { status } : {}, { sort: { createdAt: -1 } })).filter(
+    (o) => !needle || [o.orderNumber, o.customer?.name, o.customer?.email, o.customer?.phone].some((s) => s?.toLowerCase().includes(needle))
+  );
+  res.json({ orders, statuses: ORDER_STATUSES });
+});
+
+router.patch("/admin/orders/:id", async (req, res) => {
+  const order = await collection("orders").findOne({ _id: req.params.id });
+  if (!order) throw fail(404, "Order not found");
+  const set = {};
+  if (req.body?.status) {
+    if (!ORDER_STATUSES.includes(req.body.status)) throw fail(400, "Unknown status");
+    set.status = req.body.status;
+    set.timeline = [...(order.timeline ?? []), { status: req.body.status, at: new Date().toISOString(), by: req.user.email }];
+  }
+  if (typeof req.body?.trackingNumber === "string") set.trackingNumber = req.body.trackingNumber.trim();
+  if (typeof req.body?.note === "string") set.adminNote = req.body.note;
+  const updated = await collection("orders").updateOne({ _id: order._id }, set);
+  const { timeline, ...logged } = set;
+  await audit(req, { action: "update", resource: "orders", target: { id: order._id, label: order.orderNumber }, changes: diff(pick(order, Object.keys(logged)), logged) });
+  res.json({ order: updated });
+});
+
+// ---------- customers ----------
+
+router.get("/admin/users", async (_req, res) => {
+  const [users, orders] = await Promise.all([collection("users").find({}, { sort: { createdAt: -1 } }), collection("orders").find({})]);
+  res.json({
+    users: users.map((u) => {
+      const theirs = orders.filter((o) => o.userId === u._id);
+      return { ...publicUser(u), orders: theirs.length, spent: theirs.filter((o) => REVENUE_STATUSES.has(o.status)).reduce((s, o) => s + o.total, 0) };
+    }),
+  });
+});
+
+router.patch("/admin/users/:id", async (req, res) => {
+  if (req.params.id === req.user._id) throw fail(400, "You can't block your own account");
+  const before = await collection("users").findOne({ _id: req.params.id });
+  const user = await collection("users").updateOne({ _id: req.params.id }, { blocked: Boolean(req.body?.blocked) });
+  if (!user) throw fail(404, "User not found");
+  await audit(req, { action: user.blocked ? "block" : "unblock", resource: "users", target: { id: user._id, label: user.email }, changes: diff({ blocked: before?.blocked }, { blocked: user.blocked }) });
+  res.json({ user: publicUser(user) });
+});
+
+// ---------- settings ----------
+
+router.get("/admin/settings", async (_req, res) => {
+  res.json({ settings: await collection("settings").findOne({ key: "site" }) });
+});
+
+router.put("/admin/settings", async (req, res) => {
+  const { key, ...set } = strip(req.body ?? {});
+  const before = await collection("settings").findOne({ key: "site" });
+  const settings = await collection("settings").updateOne({ key: "site" }, set);
+  await audit(req, { action: "update", resource: "settings", target: { id: "site", label: "Site settings" }, changes: diff(pick(before, Object.keys(set)), set) });
+  res.json({ settings });
+});
+
+router.post("/admin/products/sync", async (_req, res) => {
+  const result = await syncProducts();
+  invalidateIndex();
+  await audit(req, { action: "sync", resource: "products", summary: `synced catalogue from products.js (${result.created} created, ${result.updated} updated)` });
+  res.json(result);
+});
+
+// ---------- AI assistant usage ----------
+
+// Claude Haiku 5.5 list prices, USD per million tokens (cache reads ~0.1×, cache writes ~1.25× input).
+const PRICE = { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 };
+const USD_TO_INR = 84; // rough conversion for the dashboard
+
+router.get("/admin/chat-logs", async (_req, res) => {
+  const logs = await collection("chat_logs").find({}, { sort: { createdAt: -1 } });
+  const cost = (u = {}) =>
+    ((u.input_tokens ?? 0) * PRICE.input + (u.output_tokens ?? 0) * PRICE.output + (u.cache_read_input_tokens ?? 0) * PRICE.cacheRead + (u.cache_creation_input_tokens ?? 0) * PRICE.cacheWrite) / 1e6;
+  const monthAgo = new Date(Date.now() - 30 * 86400000).toISOString();
+  const recent = logs.filter((l) => l.createdAt >= monthAgo);
+  const usd = recent.reduce((s, l) => s + cost(l.usage), 0);
+  res.json({
+    last30Days: { conversations: recent.length, estimatedUsd: Number(usd.toFixed(4)), estimatedInr: Math.round(usd * USD_TO_INR) },
+    logs: logs.slice(0, 200).map((l) => ({ ...l, estimatedInr: Number((cost(l.usage) * USD_TO_INR).toFixed(3)) })),
+  });
+});
+
+// ---------- generic CRUD for content collections ----------
+
+const INDEXED = new Set(["products", "posts", "knowledge"]); // changes refresh the assistant's search index
+
+const RESOURCES = {
+  products: { unique: "slug", required: ["slug", "name", "category", "variants"] },
+  offers: { required: ["title"] },
+  coupons: { unique: "code", required: ["code", "type", "value"], normalize: (d) => ({ ...d, code: d.code ? String(d.code).toUpperCase().trim() : d.code }) },
+  posts: { unique: "slug", required: ["slug", "title"] },
+  testimonials: { required: ["name", "quote"] },
+  videos: { required: ["url"] },
+  knowledge: { required: ["title", "body"] },
+};
+
+for (const [name, { unique, required, normalize = (d) => d }] of Object.entries(RESOURCES)) {
+  router.get(`/admin/${name}`, async (_req, res) => {
+    res.json({ items: await collection(name).find({}, { sort: { createdAt: -1 } }) });
+  });
+
+  router.post(`/admin/${name}`, async (req, res) => {
+    const doc = normalize(strip(req.body ?? {}));
+    const missing = required.filter((f) => doc[f] === undefined || doc[f] === "");
+    if (missing.length) throw fail(400, `Missing: ${missing.join(", ")}`);
+    if (unique && (await collection(name).findOne({ [unique]: doc[unique] }))) throw fail(409, `${unique} "${doc[unique]}" already exists`);
+    const item = await collection(name).insertOne(doc);
+    if (INDEXED.has(name)) invalidateIndex();
+    await audit(req, { action: "create", resource: name, target: { id: item._id, label: labelOf(item) }, changes: diff({}, item) });
+    res.status(201).json({ item });
+  });
+
+  router.put(`/admin/${name}/:id`, async (req, res) => {
+    const doc = normalize(strip(req.body ?? {}));
+    if (unique && doc[unique]) {
+      const clash = await collection(name).findOne({ [unique]: doc[unique] });
+      if (clash && clash._id !== req.params.id) throw fail(409, `${unique} "${doc[unique]}" already exists`);
+    }
+    const before = await collection(name).findOne({ _id: req.params.id });
+    if (!before) throw fail(404, "Not found");
+    const item = await collection(name).updateOne({ _id: req.params.id }, doc);
+    if (INDEXED.has(name)) invalidateIndex();
+    const changes = diff(pick(before, Object.keys(doc)), doc);
+    if (changes.length) await audit(req, { action: "update", resource: name, target: { id: item._id, label: labelOf(item) }, changes });
+    res.json({ item });
+  });
+
+  router.delete(`/admin/${name}/:id`, async (req, res) => {
+    const before = await collection(name).findOne({ _id: req.params.id });
+    if (!before || !(await collection(name).deleteOne({ _id: req.params.id }))) throw fail(404, "Not found");
+    if (INDEXED.has(name)) invalidateIndex();
+    await audit(req, { action: "delete", resource: name, target: { id: before._id, label: labelOf(before) }, changes: diff(before, {}) });
+    res.json({ ok: true });
+  });
+}
+
+// ---------- inline page content (site text edited on the storefront) ----------
+
+// One document per text key, e.g. { key: "home.stats.0.value", value: "2.4 lakh+" }.
+router.put("/admin/page-content", async (req, res) => {
+  const changes = req.body?.changes;
+  if (!changes || typeof changes !== "object" || Array.isArray(changes)) throw fail(400, "Expected { changes: { key: value } }");
+  const col = collection("page_content");
+  const logged = [];
+  for (const [key, value] of Object.entries(changes).slice(0, 500)) {
+    if (!/^[\w.-]{1,120}$/.test(key)) throw fail(400, `Bad key: ${key}`);
+    const existing = await col.findOne({ key });
+    if (value === null) {
+      if (existing) {
+        await col.deleteOne({ key });
+        logged.push({ field: key, from: existing.value, to: "(reset to default)" });
+      }
+      continue;
+    }
+    if (typeof value === "string" && value.length > 20000) throw fail(400, `${key} is too long`);
+    if (existing) {
+      if (JSON.stringify(existing.value) === JSON.stringify(value)) continue;
+      await col.updateOne({ key }, { value, updatedBy: req.user.email });
+    } else {
+      await col.insertOne({ key, value, updatedBy: req.user.email });
+    }
+    logged.push({ field: key, from: existing?.value ?? "(default)", to: value });
+  }
+  if (logged.length) {
+    await audit(req, { action: "update", resource: "page-content", target: { label: "Site text" }, changes: diff(Object.fromEntries(logged.map((c) => [c.field, c.from])), Object.fromEntries(logged.map((c) => [c.field, c.to]))), summary: `edited ${logged.length} text item${logged.length === 1 ? "" : "s"} on the site` });
+  }
+  const all = await col.find({});
+  res.json({ content: Object.fromEntries(all.map((d) => [d.key, d.value])), changed: logged.length });
+});
+
+// ---------- uploads (images / videos) ----------
+
+// Raw body upload: Content-Type is the file type, X-Filename the original name.
+router.post("/admin/uploads", express.raw({ type: () => true, limit: "80mb" }), async (req, res) => {
+  const contentType = String(req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+  if (!ALLOWED_TYPES.has(contentType)) throw fail(415, "Only JPG, PNG, WebP, GIF, AVIF images and MP4/WebM/MOV videos can be uploaded");
+  if (!Buffer.isBuffer(req.body) || req.body.length === 0) throw fail(400, "Empty file");
+  const filename = decodeURIComponent(String(req.headers["x-filename"] ?? "upload")).slice(0, 200);
+  const saved = await saveUpload(req.body, { contentType, filename, uploadedBy: req.user.email });
+  await audit(req, { action: "upload", resource: "uploads", target: { id: saved.id, label: filename }, summary: `uploaded ${contentType.startsWith("video") ? "video" : "image"} "${filename}" (${(req.body.length / 1048576).toFixed(1)} MB)` });
+  res.status(201).json(saved);
+});
+
+// ---------- activity log ----------
+
+router.get("/admin/audit-logs", async (req, res) => {
+  const { admin, resource, q } = req.query;
+  const needle = String(q ?? "").toLowerCase();
+  const logs = (await collection("audit_logs").find({}, { sort: { at: -1 } })).filter(
+    (l) =>
+      (!admin || l.admin?.email === admin) &&
+      (!resource || l.resource === resource) &&
+      (!needle || [l.summary, l.targetLabel, l.admin?.email, ...(l.changes ?? []).map((c) => c.field)].some((s) => String(s ?? "").toLowerCase().includes(needle)))
+  );
+  const limit = Math.min(Number(req.query.limit) || 300, 1000);
+  res.json({
+    logs: logs.slice(0, limit),
+    total: logs.length,
+    admins: [...new Set((await collection("audit_logs").find({})).map((l) => l.admin?.email).filter(Boolean))],
+  });
+});
+
+export default router;
