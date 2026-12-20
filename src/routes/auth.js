@@ -41,7 +41,7 @@ router.post("/auth/login", authLimiter, async (req, res) => {
   const user = await collection("users").findOne({ email });
   // Unknown email: tell the form, so it can move the details to "Create account".
   // (This does reveal whether an email is registered; the rate limiter above slows probing.)
-  if (!user) return res.status(404).json({ error: "No account found with this email - create one below.", code: "no_account" });
+  if (!user) return res.status(401).json({ error: "No account found with this email - create one below.", code: "no_account" });
   if (!(await verifyPassword(password, user.passwordHash))) return res.status(401).json({ error: "Incorrect password. Please try again.", code: "wrong_password" });
   if (user.blocked) return res.status(403).json({ error: "This account has been disabled. Please contact support." });
   await collection("users").updateOne({ _id: user._id }, { lastLoginAt: new Date().toISOString() });
