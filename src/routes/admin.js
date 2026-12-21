@@ -135,6 +135,19 @@ router.get("/admin/chat-logs", async (_req, res) => {
   });
 });
 
+// ---------- newsletter subscribers (sign-ups from the home page) ----------
+
+router.get("/admin/subscribers", async (_req, res) => {
+  res.json({ items: await collection("subscribers").find({}, { sort: { subscribedAt: -1 } }) });
+});
+
+router.delete("/admin/subscribers/:id", async (req, res) => {
+  const before = await collection("subscribers").findOne({ _id: req.params.id });
+  if (!before || !(await collection("subscribers").deleteOne({ _id: req.params.id }))) throw fail(404, "Not found");
+  await audit(req, { action: "delete", resource: "subscribers", target: { id: before._id, label: before.email }, changes: diff(before, {}) });
+  res.json({ ok: true });
+});
+
 // ---------- generic CRUD for content collections ----------
 
 const INDEXED = new Set(["products", "posts", "knowledge"]); // changes refresh the assistant's search index

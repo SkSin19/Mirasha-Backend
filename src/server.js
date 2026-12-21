@@ -13,6 +13,7 @@ import authRoutes from "./routes/auth.js";
 import contentRoutes from "./routes/content.js";
 import adminRoutes from "./routes/admin.js";
 import chatRoutes from "./routes/chat.js";
+import newsletterRoutes from "./routes/newsletter.js";
 import shopifyRoutes, { shopifyWebhook } from "./routes/shopify.js";
 import { shopifyEnabled } from "./shopify.js";
 import { notFound, errorHandler } from "./middleware/error.js";
@@ -40,6 +41,7 @@ app.use("/api", shopifyRoutes);
 app.use("/api", authRoutes);
 app.use("/api", contentRoutes);
 app.use("/api", chatRoutes);
+app.use("/api", newsletterRoutes);
 app.use("/api", adminRoutes);
 
 app.use(notFound);
