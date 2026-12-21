@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { collection } from "../store/index.js";
 import { findUpload } from "../uploads.js";
+import { shopifyStoreUrl } from "../shopify.js";
 
 const router = Router();
 
@@ -11,7 +12,9 @@ const PUBLIC_SETTINGS = ["siteName", "domain", "whatsappNumber", "whatsappMessag
 
 router.get("/settings", async (_req, res) => {
   const s = (await collection("settings").findOne({ key: "site" })) ?? {};
-  res.json({ settings: Object.fromEntries(PUBLIC_SETTINGS.map((k) => [k, s[k]])) });
+  const settings = Object.fromEntries(PUBLIC_SETTINGS.map((k) => [k, s[k]]));
+  settings.shopifyUrl = shopifyStoreUrl(s.shopifyUrl); // never the old placeholder store
+  res.json({ settings });
 });
 
 router.get("/offers", async (_req, res) => {

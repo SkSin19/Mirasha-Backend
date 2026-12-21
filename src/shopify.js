@@ -27,6 +27,22 @@ export function shopifyConfig() {
 
 export const shopifyEnabled = () => shopifyConfig() !== null;
 
+// The store linked from the site's header and footer ("Shopify ↗").
+export const DEFAULT_STORE_URL = "https://fkrh0f-ny.myshopify.com";
+const OLD_PLACEHOLDER = /^https?:\/\/mirasha\.myshopify\.com\/?$/i;
+
+/**
+ * Public link to the Shopify store: the admin's setting when it's a real store, otherwise the
+ * store from SHOPIFY_STORE_DOMAIN, otherwise the default above.
+ */
+export function shopifyStoreUrl(setting) {
+  const value = String(setting ?? "").trim();
+  if (value && !OLD_PLACEHOLDER.test(value)) return value.replace(/\/+$/, "");
+  const raw = env("SHOPIFY_STORE_DOMAIN").replace(/\/+$/, "");
+  if (raw) return /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+  return DEFAULT_STORE_URL;
+}
+
 const fail = (status, message) => Object.assign(new Error(message), { status });
 
 async function gql(query, variables = {}) {

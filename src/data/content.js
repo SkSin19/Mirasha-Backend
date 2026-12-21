@@ -9,7 +9,7 @@ export const settings = {
   whatsappNumber: "919899491916", // international format, digits only
   whatsappMessage: "Hi Mirasha! I'd like to know more about your products.",
   instagramUrl: "https://www.instagram.com/mirasha.wellness/",
-  shopifyUrl: "https://mirasha.myshopify.com", // PLACEHOLDER - replace with the real store URL
+  shopifyUrl: "https://fkrh0f-ny.myshopify.com",
   supportEmail: "diyamonga25@gmail.com",
   supportPhone: "+91 98994 91916",
   freeShippingAbove: 499,
