@@ -14,6 +14,7 @@ import { pullCoupons, retryCoupons } from "./shopify-coupons.js";
 import { syncCollections } from "./shopify-collections.js";
 import { changedKeys, COMBO_KEYS, comboUnknown, decodeFields, editedKeys, encodeFields, ensureDefinitions, FIELDS, NAMESPACE, readFields, sameValue, writeFields } from "./shopify-fields.js";
 import { mergeProduct, newProduct, pairVariants, snapshot } from "./shopify-merge.js";
+import { orderPrefix } from "./orders.js";
 import { refreshSite } from "./site-refresh.js";
 import { clearShopifyCache, shopifyEnabled, visibleHandles } from "./shopify.js";
 
@@ -705,7 +706,15 @@ export function startSync() {
   setInterval(safe, 5 * 60 * 1000).unref();
 }
 
-const hookScopes = (have) => ["hooks-2", ...OPTIONAL_SCOPES.filter((s) => have.has(s))].join(",");
+const hookScopes = (have) => ["hooks-3", ...OPTIONAL_SCOPES.filter((s) => have.has(s))].join(",");
+
+async function subscribe(topic, uri) {
+  const r = await admin(
+    `mutation syncHook($topic: WebhookSubscriptionTopic!, $sub: WebhookSubscriptionInput!) { webhookSubscriptionCreate(topic: $topic, webhookSubscription: $sub) { userErrors { field message } } }`,
+    { topic, sub: { uri, format: "JSON" } }
+  );
+  check(r.webhookSubscriptionCreate);
+}
 
 /**
  * Asks Shopify to notify us the moment something changes. Safe to repeat: only missing
@@ -718,19 +727,25 @@ export async function ensureWebhooks() {
     const uri = `${api}/api/shopify/webhooks`;
     const topics = ["PRODUCTS_CREATE", "PRODUCTS_UPDATE", "PRODUCTS_DELETE", "INVENTORY_LEVELS_UPDATE", "COLLECTIONS_CREATE", "COLLECTIONS_UPDATE", "COLLECTIONS_DELETE"];
     const have = await grantedScopes();
-    if (have.has("read_orders")) topics.push("ORDERS_CREATE", "ORDERS_UPDATED", "ORDERS_PAID", "ORDERS_CANCELLED", "ORDERS_FULFILLED", "ORDERS_PARTIALLY_FULFILLED");
+    if (have.has("read_orders")) topics.push("ORDERS_CREATE", "ORDERS_UPDATED", "ORDERS_PAID", "ORDERS_CANCELLED", "ORDERS_DELETE", "ORDERS_FULFILLED", "ORDERS_PARTIALLY_FULFILLED");
     if (have.has("read_fulfillments")) topics.push("FULFILLMENTS_CREATE", "FULFILLMENTS_UPDATE");
     if (have.has("write_discounts")) topics.push("DISCOUNTS_CREATE", "DISCOUNTS_UPDATE", "DISCOUNTS_DELETE");
     const { webhookSubscriptions } = await admin(`query syncHooks { webhookSubscriptions(first: 100) { nodes { topic uri } } }`);
+    let ordersRefused = false;
     for (const topic of topics) {
       if (webhookSubscriptions.nodes.some((w) => w.topic === topic && w.uri === uri)) continue;
-      const r = await admin(
-        `mutation syncHook($topic: WebhookSubscriptionTopic!, $sub: WebhookSubscriptionInput!) { webhookSubscriptionCreate(topic: $topic, webhookSubscription: $sub) { userErrors { field message } } }`,
-        { topic, sub: { uri, format: "JSON" } }
-      );
-      check(r.webhookSubscriptionCreate);
+      const aboutOrders = /^(ORDERS|FULFILLMENTS)_/.test(topic);
+      if (aboutOrders && ordersRefused) continue;
+      try {
+        await subscribe(topic, uri);
+      } catch (err) {
+        // Shopify gives apps orders only after "protected customer data access" is approved. The rest works without it.
+        if (!aboutOrders || !/protected customer data/i.test(err.message)) throw err;
+        ordersRefused = true;
+      }
     }
-    await saveSettings({ instant: true, instantError: null, hookScopes: hookScopes(have) });
+    // while refused, hookScopes stays empty, so it is tried again when the sync page opens
+    await saveSettings({ instant: true, instantError: null, ordersRefused, hookScopes: ordersRefused ? null : hookScopes(have) });
   } catch (err) {
     console.error("[shopify-sync] notifications:", err.message);
     await saveSettings({ instant: false, instantError: err.message });
@@ -739,6 +754,15 @@ export async function ensureWebhooks() {
 
 // ---------- compare screen ----------
 
+/** The text in front of order numbers in Shopify's settings, and what it should be for the next order. */
+async function orderIdFormat() {
+  const { shop } = await admin(`query orderIdFormat { shop { orderNumberFormatPrefix orderNumberFormatSuffix } }`);
+  const numbers = (await collection("orders").find({ source: "shopify" })).map((o) => Number(/(\d+)$/.exec(o.shopifyNumber ?? "")?.[1]) || 0);
+  const next = Math.max(1000, ...numbers) + 1;
+  const prefix = orderPrefix(next);
+  return { current: shop.orderNumberFormatPrefix, suffix: shop.orderNumberFormatSuffix, prefix, next: prefix + next, ok: shop.orderNumberFormatPrefix === prefix && !shop.orderNumberFormatSuffix, lastNumber: Number("9".repeat(String(next).length)) };
+}
+
 /** Both catalogues side by side, plus the state of the connection. Changes nothing. */
 export async function compare() {
   const settings = await collection("settings").findOne(KEY);
@@ -746,15 +770,18 @@ export async function compare() {
   if (!base.configured) return { ...base, rows: [], onlyInShopify: [], missingScopes: [] };
 
   const have = await grantedScopes({ fresh: true });
-  base.ordersAutomatic = have.has("read_orders");
-  if (base.enabled && (!base.instant || settings.hookScopes !== hookScopes(have))) {
+    if (base.enabled && (!base.instant || settings.hookScopes !== hookScopes(have))) {
     await ensureWebhooks(); // e.g. a permission was approved just now
     const again = await collection("settings").findOne(KEY);
     Object.assign(base, { instant: Boolean(again.instant), instantError: again.instantError ?? null });
+    settings.ordersRefused = again.ordersRefused;
   }
+  base.ordersRefused = Boolean(settings?.ordersRefused);
+  base.ordersAutomatic = have.has("read_orders") && !base.ordersRefused;
   const missingScopes = REQUIRED_SCOPES.filter((s) => !have.has(s) && !have.has(s.replace(/^read_/, "write_")));
   if (missingScopes.length) return { ...base, rows: [], onlyInShopify: [], missingScopes };
 
+  base.orderIds = await orderIdFormat().catch(() => null);
   const store = await readStore();
   const [products, states] = await Promise.all([collection("products").find({}), allStates()]);
   const visible = shopifyEnabled() ? await visibleHandles(products.map((p) => p.slug)).catch(() => null) : null;

@@ -3,6 +3,7 @@
 import { collection } from "../store/index.js";
 import { shopStats } from "../stats.js";
 import { retrieve } from "./retriever.js";
+import { isOrder } from "../orders.js";
 import { buttons, ownOrder } from "./pages.js";
 import { day, orderFacts } from "./tools.js";
 
@@ -23,7 +24,7 @@ function orderText(f) {
 
 export async function basicAnswer(question, ctx) {
   const q = question.toLowerCase();
-  const number = /\bmw\s?-?0*(\d+)\b/i.exec(question)?.[1] ?? /\border\s*(?:no\.?|number|#)?\s*#?(\d{1,7})\b/i.exec(question)?.[1];
+  const number = /\b(mw?t?\s?-?\d{4,8})\b/i.exec(question)?.[1] ?? /\border\s*(?:no\.?|number|#)?\s*#?(\d{1,8})\b/i.exec(question)?.[1];
   const howTo = /\b(how (do|can|to|does)|policy|can i|is it possible)\b/.test(q);
   const answer = async (text, pages) => ({ text, buttons: await buttons(pages, ctx) });
 
@@ -37,7 +38,7 @@ export async function basicAnswer(question, ctx) {
     if (number) {
       const o = await ownOrder(ctx.user, number);
       if (!o && ctx.role === "admin") {
-        const theirs = (await collection("orders").find({})).find((x) => /^MW0*(\d+)$/.exec(x.orderNumber)?.[1] === number.replace(/^0+/, ""));
+        const theirs = (await collection("orders").find({})).find((x) => isOrder(x, number));
         if (theirs) return answer(`${theirs.customer?.name ?? "A customer"}'s order. ${orderText(await orderFacts(theirs)).replace(/^Your (\w+) request/gm, "Their $1 request")}`, [{ page: "admin_orders" }]);
       }
       if (!o) return answer("I can't find an order with this number on your account. Please check the number, or look through your orders.", [{ page: "orders" }, { page: "whatsapp" }]);

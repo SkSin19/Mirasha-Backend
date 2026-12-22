@@ -77,7 +77,7 @@ const TOOLS = [
     const mine = await collection("orders").find({ userId: user._id }, { sort: { createdAt: -1 } });
     return { total_orders: mine.length, orders: await Promise.all(mine.slice(0, 8).map(orderFacts)) };
   }, SIGNED_IN),
-  tool("my_order", "One of the signed-in person's own orders by its number, for example MW00012.", { order_number: str }, ["order_number"], async (i, { user }) => {
+  tool("my_order", "One of the signed-in person's own orders by its number, for example #MW001012.", { order_number: str }, ["order_number"], async (i, { user }) => {
     const o = await ownOrder(user, i.order_number);
     return o ? orderFacts(o) : { error: "There is no order with this number on their account." };
   }, SIGNED_IN),

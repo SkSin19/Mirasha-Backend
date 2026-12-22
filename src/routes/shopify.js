@@ -59,9 +59,9 @@ export async function shopifyWebhook(req, res) {
   if (!verifyWebhook(raw, req.get("X-Shopify-Hmac-Sha256"))) return res.status(401).json({ error: "Invalid signature" });
   const topic = req.get("X-Shopify-Topic") ?? "";
   // Something changed in Shopify (an order also changes stock): bring it to the website now.
-  if (ORDER_TOPICS.has(topic) || /^(products|collections|inventory_levels|discounts)\//.test(topic)) schedulePull();
+  if (ORDER_TOPICS.has(topic) || topic === "orders/delete" || /^(products|collections|inventory_levels|discounts)\//.test(topic)) schedulePull();
   // Acknowledge anything we don't use, so Shopify doesn't keep retrying it.
-  if (!ORDER_TOPICS.has(topic) && !SHIPMENT_TOPICS.has(topic)) return res.json({ ok: true, ignored: topic });
+  if (!ORDER_TOPICS.has(topic) && !SHIPMENT_TOPICS.has(topic) && topic !== "orders/delete") return res.json({ ok: true, ignored: topic });
 
   let payload;
   try {
@@ -70,8 +70,23 @@ export async function shopifyWebhook(req, res) {
     return res.status(400).json({ error: "Bad JSON" });
   }
 
-  await inTurn(() => (SHIPMENT_TOPICS.has(topic) ? saveShipment(payload) : saveOrder(payload, topic)));
+  await inTurn(() => (topic === "orders/delete" ? removeOrder(payload) : SHIPMENT_TOPICS.has(topic) ? saveShipment(payload) : saveOrder(payload, topic)));
   res.json({ ok: true });
+}
+
+/**
+ * An order deleted in Shopify (only possible for test orders and cancelled ones) goes here too. Its id is
+ * remembered, because a late message about it would otherwise bring it back.
+ */
+async function removeOrder({ id }) {
+  if (!id) return;
+  const shopifyOrderId = String(id);
+  if (!(await collection("removed_orders").findOne({ shopifyOrderId }))) await collection("removed_orders").insertOne({ shopifyOrderId });
+  const orders = collection("orders");
+  for (let o; (o = await orders.findOne({ shopifyOrderId })); ) {
+    await orders.deleteOne({ _id: o._id });
+    await audit(SHOPIFY_ACTOR, { action: "delete", resource: "orders", target: { id: o._id, label: o.orderNumber }, summary: `Shopify order ${o.orderNumber} was deleted in Shopify` });
+  }
 }
 
 /** A parcel moved: update its courier details, and the order once everything has arrived. */
@@ -85,7 +100,8 @@ async function saveShipment(f) {
   await orders.updateOne({ _id: order._id }, { shipments, ...(arrived && { status: "delivered", timeline: [...(order.timeline ?? []), { status: "delivered", at: new Date().toISOString() }] }) });
 }
 
-async function saveOrder(payload, topic) {
+async function saveOrder(payload, topic, again = false) {
+  if (await collection("removed_orders").findOne({ shopifyOrderId: String(payload.id) })) return;
   const products = await collection("products").find({});
   const bySku = new Map(products.flatMap((p) => p.variants.map((v) => [String(v.sku).toLowerCase(), p.slug])));
   const byName = new Map(products.map((p) => [p.name.toLowerCase(), p.slug]));
@@ -105,7 +121,14 @@ async function saveOrder(payload, topic) {
   const existing = await orders.findOne({ shopifyOrderId: next.shopifyOrderId });
   const at = new Date().toISOString();
   if (!existing) {
-    const order = await orders.insertOne({ ...next, timeline: [{ status: next.status, at: next.createdAt }] });
+    // the _id comes from Shopify's, so the database itself refuses a second copy, also when two servers run at once
+    let order;
+    try {
+      order = await orders.insertOne({ _id: `shopify-${next.shopifyOrderId}`, ...next, timeline: [{ status: next.status, at: next.createdAt }] });
+    } catch (err) {
+      if (err.code === 11000 && !again) return saveOrder(payload, topic, true);
+      throw err;
+    }
     await audit(SHOPIFY_ACTOR, {
       action: "create",
       resource: "orders",

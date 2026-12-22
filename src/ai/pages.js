@@ -1,5 +1,6 @@
 // Every button the assistant can show. The model only names a page; the address and the words on
 // the button come from here, so it can never send anyone to a made-up or outside address.
+import { isOrder } from "../orders.js";
 import { collection } from "../store/index.js";
 import { getProduct } from "../repositories/productRepo.js";
 import { adminPath } from "../auth.js";
@@ -39,11 +40,9 @@ const signIn = (next) => ({ label: "Sign in", url: `/login?next=${encodeURICompo
 
 /** One of this customer's own orders, by our number, the payment number, or just its digits. */
 export async function ownOrder(user, number) {
-  const n = String(number ?? "").trim().toUpperCase().replace(/^#/, "");
-  if (!user || !n) return null;
+  if (!user) return null;
   const mine = await collection("orders").find({ userId: user._id });
-  const digits = /^\d+$/.test(n) ? n.replace(/^0+/, "") : null;
-  return mine.find((o) => o.orderNumber === n || o.shopifyNumber === `#${n}`) ?? (digits && mine.find((o) => /^MW0*(\d+)$/.exec(o.orderNumber)?.[1] === digits)) ?? null;
+  return mine.find((o) => isOrder(o, number)) ?? null;
 }
 
 /** { label, url } for a page this person may open, or null. */

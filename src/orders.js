@@ -2,29 +2,62 @@
 import { collection } from "./store/index.js";
 import { cleanPhone } from "./otp.js";
 
-const pad = (n) => `MW${String(n).padStart(5, "0")}`;
-
-/**
- * Our order number for a Shopify order. Shopify counts from 1001, so #1001 is MW00001. It is
- * worked out from Shopify's number, so both always point at the same order and the same rule can
- * be used inside Shopify's emails.
+/*
+ * Order IDs: the same text in Shopify, in our database and on the website, always "#" and 8 characters.
+ *
+ * Shopify makes the ID: its own running number (from 1001, never reused) with the text typed under
+ * Settings -> General -> Order ID in front. An order can't be renamed later, and no app can change that
+ * text, so we take the ID over as it is. For the length to stay the same, the text gets shorter as the
+ * number grows: #MW001001 ... #MW999999, #M1000000 ... #M9999999, #10000000 ... #99999999.
  */
-export const orderNumberFor = (shopifyNumber) => pad(shopifyNumber > 1000 ? shopifyNumber - 1000 : shopifyNumber);
-
-export async function nextOrderNumber() {
-  const orders = collection("orders");
-  let n = (await orders.count({})) + 1;
-  while (await orders.findOne({ orderNumber: pad(n) })) n++;
-  return pad(n);
+const LENGTH = 8;
+/** The text that belongs in front of this number in Shopify's settings. */
+export function orderPrefix(n) {
+  const digits = String(n).length;
+  return `#${"MW".slice(0, Math.max(0, LENGTH - Math.max(6, digits)))}${"0".repeat(Math.max(0, 6 - digits))}`;
 }
 
-/** Orders saved before we had our own numbers. */
+/** The ID of a Shopify order. Until the text is set there its name is just "#1017": then we add it ourselves. */
+export function orderIdOf(name, number) {
+  const given = String(name ?? "").trim();
+  if (/[a-z]/i.test(given) || /^#\d{8,}$/.test(given)) return given;
+  const n = Number(number) || Number(/\d+/.exec(given)?.[0]);
+  return n ? orderPrefix(n) + n : given;
+}
+
+// Orders placed while no Shopify store is connected (on a developer's computer) have their own series,
+// so they can never take an ID that Shopify gives out later.
+const OWN = /^#MWT\d{5}$/;
+export async function nextOrderNumber() {
+  const orders = collection("orders");
+  let n = 1;
+  for (const o of await orders.find({})) if (OWN.test(o.orderNumber)) n = Math.max(n, Number(o.orderNumber.slice(4)) + 1);
+  return `#MWT${String(n).padStart(5, "0")}`;
+}
+
+/** Gives orders saved with an earlier kind of number their ID. */
 export async function renumberOrders() {
   const orders = collection("orders");
-  for (const o of await orders.find({ source: "shopify" })) {
-    const n = Number(/^#?(\d+)$/.exec(String(o.orderNumber))?.[1]);
-    if (n) await orders.updateOne({ _id: o._id }, { orderNumber: orderNumberFor(n), shopifyNumber: `#${n}` });
+  for (const o of await orders.find({}, { sort: { createdAt: 1 } })) {
+    if (o.source !== "shopify") {
+      if (!OWN.test(o.orderNumber)) await orders.updateOne({ _id: o._id }, { orderNumber: await nextOrderNumber() });
+      continue;
+    }
+    const name = o.shopifyNumber ?? o.orderNumber;
+    const id = orderIdOf(name);
+    if (id !== o.orderNumber || !o.shopifyNumber) await orders.updateOne({ _id: o._id }, { orderNumber: id, shopifyNumber: name });
   }
+}
+
+/** Is this the order someone means by "#MW001017", "mw 1017" or "1017"? */
+export function isOrder(o, typed) {
+  const parts = (v) => /^([A-Z]*)0*(\d+)$/.exec(String(v ?? "").toUpperCase().replace(/[^A-Z0-9]/g, ""));
+  const asked = parts(typed);
+  if (!asked) return false;
+  return [o.orderNumber, o.shopifyNumber].some((v) => {
+    const own = parts(v);
+    return own && own[2] === asked[2] && (!asked[1] || asked[1].includes("T") === own[1].includes("T"));
+  });
 }
 
 const canCancel = (o) => ["pending_payment", "paid", "processing"].includes(o.status) && o.fulfillmentStatus !== "partial";
@@ -38,7 +71,7 @@ export async function publicOrder(o, products) {
   return {
     _id: o._id,
     orderNumber: o.orderNumber,
-    paymentReference: o.shopifyNumber ?? null,
+    paymentReference: o.shopifyNumber && o.shopifyNumber !== o.orderNumber ? o.shopifyNumber : null,
     status: o.status,
     createdAt: o.createdAt,
     items: (o.items ?? []).map((i) => {

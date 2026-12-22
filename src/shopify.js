@@ -6,7 +6,7 @@
 // webhook and we keep a copy of the order (for "My orders", the admin panel and the log).
 // With nothing configured, the site keeps its own checkout.
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { orderNumberFor } from "./orders.js";
+import { orderIdOf } from "./orders.js";
 
 const env = (k) => (process.env[k] ?? "").trim();
 
@@ -242,7 +242,7 @@ export function toOrder(o, { slugFor } = {}) {
   return {
     source: "shopify",
     shopifyOrderId: String(o.id),
-    orderNumber: o.order_number ? orderNumberFor(o.order_number) : o.name,
+    orderNumber: orderIdOf(o.name, o.order_number),
     shopifyNumber: o.name || `#${o.order_number}`, // what Shopify shows on its payment page and in its emails
     shopifyUpdatedAt: o.updated_at ? new Date(o.updated_at).toISOString() : null,
     shipments: shipmentsOf(o),
