@@ -20,9 +20,12 @@ router.get("/checkout/config", (_req, res) => {
  */
 router.post("/checkout/shopify", requireUser, async (req, res) => {
   if (!shopifyEnabled()) return res.status(503).json({ error: "Online payment isn't switched on yet." });
-  // Validates the items against our catalogue (slugs, sizes, quantities). Coupons are
-  // Shopify discount codes here, so they're checked by Shopify, not by us.
-  const quote = await priceCart(req.body?.items, { user: req.user });
+  // Validates the items against our catalogue (slugs, sizes, quantities) and, for our own
+  // coupons, their rules: "first order only" can only be checked here. Codes that exist only in
+  // Shopify are checked by Shopify.
+  const code = String(req.body?.couponCode ?? "").trim().toUpperCase();
+  const ours = code ? await collection("coupons").findOne({ code }) : null;
+  const quote = await priceCart(req.body?.items, { user: req.user, couponCode: ours ? code : undefined });
   const products = await getProductsBySlugs([...new Set(quote.items.map((l) => l.slug))]);
   const lines = await matchVariants(quote.items, products);
   const checkout = await createShopifyCheckout({ lines, user: req.user, couponCode: req.body?.couponCode });

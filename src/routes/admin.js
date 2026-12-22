@@ -5,6 +5,7 @@ import { syncProducts } from "../store/seed.js";
 import { invalidateIndex } from "../ai/retriever.js";
 import { audit, diff, labelOf } from "../audit.js";
 import { ALLOWED_TYPES, saveUpload } from "../uploads.js";
+import { compareCoupons, couponDeleted, couponSaved, pushCoupon } from "../shopify-coupons.js";
 import { compare, keepCurrentStock, noteEdit, pullProduct, pullStock, pushAll, pushDelete, pushEdit, pushNew, setSyncEnabled, syncEnabled } from "../shopify-sync.js";
 
 // Everything here is behind requireAdmin (session + allow-listed email). Non-admins get 404s.
@@ -136,7 +137,20 @@ router.post("/admin/products/sync", async (req, res) => {
 
 // ---------- Shopify catalogue sync ----------
 
-router.get("/admin/shopify/compare", async (_req, res) => res.json(await compare()));
+router.get("/admin/shopify/compare", async (_req, res) => {
+  const products = await compare();
+  const ready = products.configured && !products.missingScopes.length;
+  res.json({ ...products, coupons: ready ? await compareCoupons() : null });
+});
+
+router.post("/admin/shopify/coupons/:id/push", async (req, res) => {
+  const coupon = await collection("coupons").findOne({ _id: req.params.id });
+  if (!coupon) throw fail(404, "Not found");
+  const result = await pushCoupon(coupon);
+  if (!result.ok) throw fail(502, result.error);
+  await audit(req, { action: "sync", resource: "coupons", target: { id: coupon._id, label: coupon.code }, summary: `sent coupon "${coupon.code}" to Shopify` });
+  res.json(result);
+});
 
 router.put("/admin/shopify/sync", async (req, res) => {
   const enabled = Boolean(req.body?.enabled);
@@ -224,7 +238,7 @@ for (const [name, { unique, required, normalize = (d) => d }] of Object.entries(
     const item = await collection(name).insertOne(doc);
     if (INDEXED.has(name)) invalidateIndex();
     await audit(req, { action: "create", resource: name, target: { id: item._id, label: labelOf(item) }, changes: diff({}, item) });
-    const shopify = name === "products" ? await pushNew(item) : null;
+    const shopify = name === "products" ? await pushNew(item) : name === "coupons" ? await couponSaved(item) : null;
     res.status(201).json({ item, ...(shopify && { shopify }) });
   });
 
@@ -246,7 +260,7 @@ for (const [name, { unique, required, normalize = (d) => d }] of Object.entries(
     if (INDEXED.has(name)) invalidateIndex();
     const changes = diff(pick(before, Object.keys(doc)), doc);
     if (changes.length) await audit(req, { action: "update", resource: name, target: { id: item._id, label: labelOf(item) }, changes });
-    const shopify = edited ? await pushEdit(item._id) : null;
+    const shopify = edited ? await pushEdit(item._id) : name === "coupons" ? await couponSaved(item, before) : null;
     res.json({ item, ...(shopify && { shopify }) });
   });
 
@@ -255,7 +269,7 @@ for (const [name, { unique, required, normalize = (d) => d }] of Object.entries(
     if (!before || !(await collection(name).deleteOne({ _id: req.params.id }))) throw fail(404, "Not found");
     if (INDEXED.has(name)) invalidateIndex();
     await audit(req, { action: "delete", resource: name, target: { id: before._id, label: labelOf(before) }, changes: diff(before, {}) });
-    const shopify = name === "products" ? await pushDelete(before) : null;
+    const shopify = name === "products" ? await pushDelete(before) : name === "coupons" ? await couponDeleted(before) : null;
     res.json({ ok: true, ...(shopify && { shopify }) });
   });
 }

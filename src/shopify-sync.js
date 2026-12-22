@@ -9,6 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { collection } from "./store/index.js";
 import { audit, diff } from "./audit.js";
+import { retryCoupons } from "./shopify-coupons.js";
 import { clearShopifyCache, shopifyEnabled, visibleHandles } from "./shopify.js";
 
 const env = (k) => (process.env[k] ?? "").trim();
@@ -58,7 +59,7 @@ async function accessToken(cfg) {
   return cachedToken.value;
 }
 
-async function admin(query, variables = {}, attempt = 0) {
+export async function admin(query, variables = {}, attempt = 0) {
   const cfg = adminConfig();
   if (!cfg) throw fail(503, "The Shopify sync isn't set up yet.");
   const token = await accessToken(cfg);
@@ -91,7 +92,22 @@ async function admin(query, variables = {}, attempt = 0) {
   return body.data;
 }
 
-function check(result) {
+/**
+ * Permissions the store has approved. A token keeps the permissions it was issued with, so if
+ * one we want is missing, ask with a fresh token (it may have been approved since).
+ */
+export async function grantedScopes() {
+  const read = async () => {
+    const { currentAppInstallation: app } = await admin(`query syncScopes { currentAppInstallation { accessScopes { handle } } }`);
+    return new Set(app.accessScopes.map((s) => s.handle));
+  };
+  const have = await read();
+  if ([...REQUIRED_SCOPES, "write_discounts"].every((s) => have.has(s)) || adminConfig().token) return have;
+  cachedToken = null;
+  return read();
+}
+
+export function check(result) {
   const e = result?.userErrors?.[0];
   if (e) throw fail(409, `Shopify said: ${e.message}`);
   return result;
@@ -119,7 +135,7 @@ async function saveState(productId, set) {
 
 // One Shopify job at a time, so a stock pull never overlaps a product being sent.
 let tail = Promise.resolve();
-function queue(job) {
+export function queue(job) {
   const run = tail.then(job, job);
   tail = run.catch(() => {});
   return run;
@@ -495,6 +511,7 @@ export function schedulePull() {
 async function tick() {
   if (!(await syncEnabled())) return;
   for (const s of await collection("shopify_sync").find({})) if (["error", "waiting"].includes(s.status)) await run(s.productId);
+  await retryCoupons();
   await pullStock().catch((err) => saveSettings({ lastPullError: err.message }));
 }
 
@@ -513,8 +530,7 @@ export async function compare() {
   const base = { configured: syncConfigured(), enabled: Boolean(settings?.enabled), lastPullAt: settings?.lastPullAt ?? null, lastPullError: settings?.lastPullError ?? null };
   if (!base.configured) return { ...base, rows: [], onlyInShopify: [], missingScopes: [] };
 
-  const { currentAppInstallation: app } = await admin(`query syncScopes { currentAppInstallation { accessScopes { handle } } }`);
-  const have = new Set(app.accessScopes.map((s) => s.handle));
+  const have = await grantedScopes();
   const missingScopes = REQUIRED_SCOPES.filter((s) => !have.has(s) && !have.has(s.replace(/^read_/, "write_")));
   if (missingScopes.length) return { ...base, rows: [], onlyInShopify: [], missingScopes };
 
