@@ -2,14 +2,17 @@
 //
 //  website -> Shopify  saving a product in our admin creates/updates it in Shopify. Only the parts
 //                      that were edited are sent, so work done in Shopify isn't overwritten.
-//  Shopify -> website  stock. Pulled after every order/stock webhook and every few minutes.
+//  Shopify -> website  whatever was changed in Shopify since we last looked (shopify-merge.js).
+//                      Shopify notifies us within seconds; a check every few minutes catches the rest.
 //
 // Nothing runs until an admin has compared both lists and switched the sync on.
 // What still has to reach Shopify is remembered per product in `shopify_sync`, and retried.
 import { randomUUID } from "node:crypto";
 import { collection } from "./store/index.js";
 import { audit, diff } from "./audit.js";
-import { retryCoupons } from "./shopify-coupons.js";
+import { pullCoupons, retryCoupons } from "./shopify-coupons.js";
+import { mergeProduct, newProduct, pairVariants, snapshot } from "./shopify-merge.js";
+import { refreshSite } from "./site-refresh.js";
 import { clearShopifyCache, shopifyEnabled, visibleHandles } from "./shopify.js";
 
 const env = (k) => (process.env[k] ?? "").trim();
@@ -147,7 +150,7 @@ const VARIANTS = `
 query syncVariants($after: String) {
   productVariants(first: 100, after: $after) {
     pageInfo { hasNextPage endCursor }
-    nodes { id sku title price compareAtPrice inventoryQuantity inventoryItem { tracked } product { id handle title status } }
+    nodes { id sku title price compareAtPrice inventoryQuantity inventoryItem { tracked } product { id handle title status updatedAt } }
   }
 }`;
 
@@ -167,11 +170,12 @@ async function readStore() {
 }
 
 const PRODUCT_FIELDS = `
-  id handle title status tags
+  id handle title status tags updatedAt descriptionHtml vendor productType
+  media(first: 20) { nodes { id mediaContentType ... on MediaImage { image { url } } } }
   options { name optionValues { name } }
   variants(first: 100) {
     nodes {
-      id sku title inventoryQuantity
+      id sku title inventoryQuantity price compareAtPrice
       selectedOptions { name value }
       inventoryItem { id inventoryLevels(first: 20) { nodes { location { id } quantities(names: ["available"]) { quantity } } } }
     }
@@ -187,25 +191,6 @@ async function findProduct({ id, handles }) {
     if (product) return product;
   }
   return null;
-}
-
-/** Pairs our sizes with Shopify's: explicit id, SKU, name, or the only one on both sides. */
-export function pairVariants(ours, theirs) {
-  const free = new Set(theirs);
-  const pairs = new Map();
-  const take = (v, match) => {
-    if (pairs.has(v)) return;
-    const hit = [...free].find((t) => match(t, v));
-    if (hit) {
-      pairs.set(v, hit);
-      free.delete(hit);
-    }
-  };
-  for (const v of ours) take(v, (t) => v.shopifyVariantId && t.id === v.shopifyVariantId);
-  for (const v of ours) take(v, (t) => t.sku && norm(t.sku) === norm(v.sku));
-  for (const v of ours) take(v, (t) => norm(t.title) === norm(v.label));
-  if (ours.length === 1 && theirs.length === 1) take(ours[0], () => true);
-  return { pairs, extra: [...free] };
 }
 
 let locationCache = null;
@@ -307,6 +292,12 @@ async function send(p, state) {
   const removed = new Set((state.removed ?? []).map(norm));
   const existing = await findProduct({ id: state.shopifyId, handles: [p.slug, state.oldSlug] });
   if (!existing) ALL_PARTS.forEach((x) => parts.add(x));
+  else if (state.seen) {
+    // take over anything edited in Shopify meanwhile, before sending our own edit
+    const log = [];
+    p = await applyChanges(p, existing, state, log);
+    if (log.length) await audit(SHOPIFY_ACTOR, { action: "sync", resource: "products", changes: log, summary: `${log.length} change${log.length === 1 ? "" : "s"} from Shopify` });
+  }
 
   const input = {};
   if (parts.has("title")) Object.assign(input, { title: p.name, handle: p.slug });
@@ -356,7 +347,7 @@ async function send(p, state) {
     product = check(r.productSet).product;
   }
   // remember the link straight away, so a failure below can't create a second product
-  await saveState(p._id, { shopifyId: product.id });
+  await saveState(p._id, { shopifyId: product.id, seen: { ...snapshot(product), ...(input.files && { sentImages: true }) }, ...(p.isActive !== false && { imported: false }) });
 
   if (existing && stockSkus.length) {
     const { pairs } = pairVariants(p.variants, product.variants.nodes);
@@ -447,13 +438,23 @@ export async function pushAll(p) {
 }
 
 /**
- * An open editor holds the stock from when it was opened. If the admin didn't touch it, keep
- * today's number, so saving a new photo doesn't undo the sales made in the meantime.
+ * An open editor holds the sizes from when it was opened. Numbers the admin didn't touch keep
+ * today's value, so saving a new photo doesn't undo sales or a price changed in Shopify since.
+ * A size that appeared in the meantime is kept too. `base` is { sku: { price, mrp, stock } } as
+ * the editor loaded it.
  */
-export function keepCurrentStock(variants, before, baseStock) {
-  if (!Array.isArray(variants) || !baseStock) return variants;
-  const current = new Map((before.variants ?? []).map((v) => [v.sku, v.stock]));
-  return variants.map((v) => (current.has(v.sku) && baseStock[v.sku] === v.stock ? { ...v, stock: current.get(v.sku) } : v));
+export function keepCurrent(variants, before, base) {
+  if (!Array.isArray(variants) || !base) return variants;
+  const current = new Map((before.variants ?? []).map((v) => [v.sku, v]));
+  const sent = new Set(variants.map((v) => v.sku));
+  const appeared = (before.variants ?? []).filter((v) => !base[v.sku] && !sent.has(v.sku));
+  const kept = variants.map((v) => {
+    const now = current.get(v.sku);
+    if (!now || !base[v.sku]) return v;
+    const untouched = ["price", "mrp", "stock"].filter((k) => base[v.sku][k] !== undefined && base[v.sku][k] === v[k]);
+    return { ...v, ...Object.fromEntries(untouched.map((k) => [k, now[k]])) };
+  });
+  return [...kept, ...appeared];
 }
 
 // ---------- Shopify -> website ----------
@@ -465,18 +466,71 @@ const linkTo = (p, store, states) => {
 
 const allStates = async () => new Map((await collection("shopify_sync").find({})).map((s) => [s.productId, s]));
 
-/** Copies Shopify's stock counts to the website. */
-export function pullStock() {
+const show = (v) => (Array.isArray(v) ? v.map((x) => (x?.label ? `${x.label} ₹${x.price}` : x)).join(", ") : v);
+
+/** Applies what changed in Shopify to one product. Returns the product as it is now. */
+async function applyChanges(p, theirs, state, log) {
+  const now = snapshot(theirs);
+  if (!state?.seen) {
+    // first look at this product: only remember it. Existing differences are for the admin to settle.
+    await saveState(p._id, { shopifyId: theirs.id, seen: now });
+    return p;
+  }
+  const { set, seen } = mergeProduct(p, now, state.seen, { pending: new Set(state.parts ?? []), imported: state.imported });
+  if (set.slug && (await collection("products").findOne({ slug: set.slug }))) delete set.slug;
+  let item = p;
+  if (Object.keys(set).length) {
+    item = await collection("products").updateOne({ _id: p._id }, set);
+    for (const [field, to] of Object.entries(set)) log.push({ field: `${p.name}: ${field}`, from: show(p[field]), to: show(to) });
+  }
+  await saveState(p._id, { shopifyId: theirs.id, seen });
+  return item;
+}
+
+const pricesDiffer = (flat, seen) => flat.length !== seen.length || flat.some((v) => !seen.some((s) => s.id === v.id && s.price === Number(v.price) && s.cap === Number(v.compareAtPrice ?? 0)));
+
+/** Brings everything that changed in Shopify to the website: details, sizes, prices, stock, coupons. */
+export function pullChanges() {
   return queue(async () => {
     if (!(await syncEnabled())) return { changed: 0 };
+    const settings = await collection("settings").findOne(KEY);
+    const { base } = adminConfig();
+    if (settings.store && settings.store !== base) {
+      // connected to another store: what we remember is about the old one
+      for (const s of await collection("shopify_sync").find({})) await saveState(s.productId, { shopifyId: null, seen: null });
+      for (const s of await collection("shopify_coupons").find({})) await collection("shopify_coupons").updateOne({ _id: s._id }, { shopifyId: null, seen: null });
+      settings.known = null;
+      locationCache = null;
+    }
     const store = await readStore();
     const [products, states] = await Promise.all([collection("products").find({}), allStates()]);
     const log = [];
+    const linked = new Set([...states.values()].map((s) => s.shopifyId).filter(Boolean));
+
     for (const { _id } of products) {
       // read again right before writing, so an edit saved a moment ago isn't undone
-      const [p, state] = await Promise.all([collection("products").findOne({ _id }), stateOf(_id)]);
-      const theirs = p && linkTo(p, store, states);
-      if (!theirs) continue;
+      const read = () => Promise.all([collection("products").findOne({ _id }), stateOf(_id)]);
+      let [p, state] = await read();
+      if (!p) continue;
+      const theirs = linkTo(p, store, states);
+      if (!theirs) {
+        if (state?.seen && state.shopifyId && !(await findProduct({ id: state.shopifyId, handles: [] }))) {
+          // deleted in Shopify: it can't be paid for any more, so hide it (nothing is deleted here)
+          await saveState(_id, { shopifyId: null, seen: null });
+          if (p.isActive !== false) {
+            await collection("products").updateOne({ _id }, { isActive: false });
+            log.push({ field: `${p.name}: isActive`, from: true, to: false });
+          }
+        }
+        continue;
+      }
+      linked.add(theirs.id);
+      if (!state?.seen || state.seen.updatedAt !== theirs.updatedAt || pricesDiffer(theirs.variants, state.seen.variants)) {
+        const full = await findProduct({ id: theirs.id, handles: [] });
+        [p, state] = await read();
+        if (!full || !p) continue;
+        p = await applyChanges(p, full, state, log);
+      }
       const waiting = new Set(Object.keys(state?.stock ?? {}).map(norm)); // our newer number hasn't reached Shopify yet
       const { pairs } = pairVariants(p.variants, theirs.variants);
       const variants = p.variants.map((v) => {
@@ -484,14 +538,33 @@ export function pullStock() {
         if (!match?.inventoryItem?.tracked || waiting.has(norm(v.sku))) return v;
         const stock = Math.max(0, match.inventoryQuantity ?? 0);
         if (stock === v.stock) return v;
-        log.push({ field: `${p.name} (${v.label})`, from: v.stock, to: stock });
+        log.push({ field: `${p.name} (${v.label}): stock`, from: v.stock, to: stock });
         return { ...v, stock };
       });
-      if (variants.some((v, i) => v !== p.variants[i])) await collection("products").updateOne({ _id: p._id }, { variants });
+      if (variants.some((v, i) => v !== p.variants[i])) await collection("products").updateOne({ _id }, { variants });
     }
-    await saveSettings({ lastPullAt: new Date().toISOString(), lastPullError: null });
+
+    // Products that appeared in Shopify since the last look are added here, hidden until completed.
+    const known = settings.known && new Set(settings.known);
+    if (known) {
+      for (const s of store) {
+        if (known.has(s.id) || linked.has(s.id) || s.status === "ARCHIVED") continue;
+        const full = await findProduct({ id: s.id, handles: [] });
+        if (!full || (await collection("products").findOne({ slug: full.handle }))) continue;
+        const now = snapshot(full);
+        const doc = newProduct(now, { brand: full.vendor || undefined, type: full.productType, tags: full.tags });
+        doc.variants = doc.variants.map((v) => ({ ...v, stock: Math.max(0, s.variants.find((t) => t.id === v.shopifyVariantId)?.inventoryQuantity ?? 0) }));
+        const item = await collection("products").insertOne(doc);
+        await saveState(item._id, { ...CLEAN, shopifyId: full.id, seen: now, imported: true, publish: true });
+        log.push({ field: item.name, from: undefined, to: "added from Shopify, hidden until completed" });
+      }
+    }
+    log.push(...(await pullCoupons()));
+
+    await saveSettings({ store: base, known: store.map((s) => s.id), lastPullAt: new Date().toISOString(), lastPullError: null });
     if (log.length) {
-      await audit(SHOPIFY_ACTOR, { action: "sync", resource: "products", changes: log, summary: `Shopify stock update: ${log.length} size${log.length === 1 ? "" : "s"} changed` });
+      await audit(SHOPIFY_ACTOR, { action: "sync", resource: "products", changes: log, summary: `${log.length} change${log.length === 1 ? "" : "s"} from Shopify` });
+      await refreshSite();
     }
     return { changed: log.length };
   });
@@ -503,8 +576,8 @@ export function schedulePull() {
   if (!syncConfigured() || pullTimer) return;
   pullTimer = setTimeout(() => {
     pullTimer = null;
-    pullStock().catch((err) => console.error("[shopify-sync] stock pull failed:", err.message));
-  }, Number(env("SHOPIFY_PULL_DELAY_MS") || 3000));
+    pullChanges().catch((err) => console.error("[shopify-sync] pull failed:", err.message));
+  }, Number(env("SHOPIFY_PULL_DELAY_MS") || 1500));
   pullTimer.unref?.();
 }
 
@@ -512,14 +585,42 @@ async function tick() {
   if (!(await syncEnabled())) return;
   for (const s of await collection("shopify_sync").find({})) if (["error", "waiting"].includes(s.status)) await run(s.productId);
   await retryCoupons();
-  await pullStock().catch((err) => saveSettings({ lastPullError: err.message }));
+  await pullChanges().catch((err) => saveSettings({ lastPullError: err.message }));
 }
 
 export function startSync() {
   if (!syncConfigured()) return;
   const safe = () => tick().catch((err) => console.error("[shopify-sync]", err.message));
+  setTimeout(() => syncEnabled().then((on) => on && ensureWebhooks()), 4000).unref();
   setTimeout(safe, 5000).unref();
   setInterval(safe, 5 * 60 * 1000).unref();
+}
+
+/**
+ * Asks Shopify to notify us the moment something changes. Safe to repeat: only missing
+ * notifications are added. Without them everything still arrives with the regular check.
+ */
+export async function ensureWebhooks() {
+  const api = (env("PUBLIC_API_URL") || env("RENDER_EXTERNAL_URL")).replace(/\/+$/, "");
+  try {
+    if (!api.startsWith("https://")) throw fail(400, "The server doesn't know its own web address. Set PUBLIC_API_URL.");
+    const uri = `${api}/api/shopify/webhooks`;
+    const topics = ["PRODUCTS_CREATE", "PRODUCTS_UPDATE", "PRODUCTS_DELETE", "INVENTORY_LEVELS_UPDATE"];
+    if ((await grantedScopes()).has("write_discounts")) topics.push("DISCOUNTS_CREATE", "DISCOUNTS_UPDATE", "DISCOUNTS_DELETE");
+    const { webhookSubscriptions } = await admin(`query syncHooks { webhookSubscriptions(first: 100) { nodes { topic uri } } }`);
+    for (const topic of topics) {
+      if (webhookSubscriptions.nodes.some((w) => w.topic === topic && w.uri === uri)) continue;
+      const r = await admin(
+        `mutation syncHook($topic: WebhookSubscriptionTopic!, $sub: WebhookSubscriptionInput!) { webhookSubscriptionCreate(topic: $topic, webhookSubscription: $sub) { userErrors { field message } } }`,
+        { topic, sub: { uri, format: "JSON" } }
+      );
+      check(r.webhookSubscriptionCreate);
+    }
+    await saveSettings({ instant: true, instantError: null });
+  } catch (err) {
+    console.error("[shopify-sync] notifications:", err.message);
+    await saveSettings({ instant: false, instantError: err.message });
+  }
 }
 
 // ---------- compare screen ----------
@@ -527,10 +628,16 @@ export function startSync() {
 /** Both catalogues side by side, plus the state of the connection. Changes nothing. */
 export async function compare() {
   const settings = await collection("settings").findOne(KEY);
-  const base = { configured: syncConfigured(), enabled: Boolean(settings?.enabled), lastPullAt: settings?.lastPullAt ?? null, lastPullError: settings?.lastPullError ?? null };
+  const base = { configured: syncConfigured(), enabled: Boolean(settings?.enabled), lastPullAt: settings?.lastPullAt ?? null, lastPullError: settings?.lastPullError ?? null, instant: Boolean(settings?.instant), instantError: settings?.instantError ?? null };
   if (!base.configured) return { ...base, rows: [], onlyInShopify: [], missingScopes: [] };
 
   const have = await grantedScopes();
+  if (base.enabled && (!base.instant || (have.has("write_discounts") && !settings.couponHooks))) {
+    await ensureWebhooks(); // e.g. a permission was approved just now
+    await saveSettings({ couponHooks: have.has("write_discounts") });
+    const again = await collection("settings").findOne(KEY);
+    Object.assign(base, { instant: Boolean(again.instant), instantError: again.instantError ?? null });
+  }
   const missingScopes = REQUIRED_SCOPES.filter((s) => !have.has(s) && !have.has(s.replace(/^read_/, "write_")));
   if (missingScopes.length) return { ...base, rows: [], onlyInShopify: [], missingScopes };
 
@@ -547,7 +654,7 @@ export async function compare() {
     const add = (what, website, shopify) => row.differences.push({ what, website, shopify });
     if (norm(p.name) !== norm(theirs.title)) add("Name", p.name, theirs.title);
     if (p.slug !== theirs.handle) add("Handle", p.slug, theirs.handle);
-    if (statusFor(p) !== theirs.status) add("Status", statusFor(p).toLowerCase(), theirs.status.toLowerCase());
+    if (statusFor(p) !== theirs.status && !state?.imported) add("Status", statusFor(p).toLowerCase(), theirs.status.toLowerCase());
     if (visible && statusFor(p) === "ACTIVE" && !visible.has(p.slug)) add("Can be bought on the website", "yes", "not published to Headless");
     const { pairs, extra } = pairVariants(p.variants, theirs.variants);
     for (const v of p.variants) {
@@ -559,7 +666,8 @@ export async function compare() {
       if (norm(v.sku) !== norm(t.sku)) add(`${v.label}: SKU`, v.sku, t.sku || "none");
       if (Number(v.price) !== Number(t.price)) add(`${v.label}: price`, `₹${v.price}`, `₹${Number(t.price)}`);
       const mrp = Number(v.mrp) > Number(v.price) ? Number(v.mrp) : 0;
-      if (mrp !== Number(t.compareAtPrice ?? 0)) add(`${v.label}: MRP`, mrp ? `₹${mrp}` : "none", t.compareAtPrice ? `₹${Number(t.compareAtPrice)}` : "none");
+      const cap = Number(t.compareAtPrice ?? 0) > Number(t.price) ? Number(t.compareAtPrice) : 0;
+      if (mrp !== cap) add(`${v.label}: MRP`, mrp ? `₹${mrp}` : "none", cap ? `₹${cap}` : "none");
       if (!t.inventoryItem?.tracked) add(`${v.label}: stock`, v.stock, "not tracked");
       else if (Number(v.stock) !== Math.max(0, t.inventoryQuantity ?? 0)) add(`${v.label}: stock`, v.stock, t.inventoryQuantity);
     }
@@ -594,6 +702,16 @@ export function pullProduct(productId, req) {
 
 export async function setSyncEnabled(enabled) {
   if (enabled && !syncConfigured()) throw fail(400, "Add the Shopify app's client ID and secret on the server first.");
+  if (enabled && !(await syncEnabled())) {
+    // start fresh: what changed while it was off is shown as differences, not applied by surprise
+    for (const name of ["shopify_sync", "shopify_coupons"]) {
+      for (const s of await collection(name).find({})) await collection(name).updateOne({ _id: s._id }, { seen: null });
+    }
+    await saveSettings({ known: null });
+  }
   await saveSettings({ enabled });
-  if (enabled) schedulePull();
+  if (enabled) {
+    schedulePull();
+    await ensureWebhooks();
+  }
 }

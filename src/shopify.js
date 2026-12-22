@@ -162,11 +162,14 @@ export async function createShopifyCheckout({ lines, user, couponCode }) {
 // ---------- webhooks ----------
 
 export function verifyWebhook(rawBody, hmacHeader) {
-  const secret = shopifyConfig()?.webhookSecret || env("SHOPIFY_WEBHOOK_SECRET");
-  if (!secret || !hmacHeader) return false;
-  const expected = createHmac("sha256", secret).update(rawBody).digest();
+  if (!hmacHeader) return false;
   const given = Buffer.from(String(hmacHeader), "base64");
-  return given.length === expected.length && timingSafeEqual(given, expected);
+  // Webhooks made in the Shopify admin are signed with the store's secret, the ones our app
+  // registers with the app's client secret.
+  return [env("SHOPIFY_WEBHOOK_SECRET"), env("SHOPIFY_CLIENT_SECRET")].filter(Boolean).some((secret) => {
+    const expected = createHmac("sha256", secret).update(rawBody).digest();
+    return given.length === expected.length && timingSafeEqual(given, expected);
+  });
 }
 
 const money = (v) => Math.round(Number(v ?? 0));

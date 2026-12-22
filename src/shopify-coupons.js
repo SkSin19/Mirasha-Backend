@@ -1,6 +1,7 @@
-// Keeps the website's coupons and Shopify's discount codes in step (website -> Shopify).
+// Keeps the website's coupons and Shopify's discount codes in step.
 // Saving a coupon in our admin creates or updates the code with the same name in Shopify;
 // switching it off or deleting it deactivates the code there (never deletes it).
+// Changes made to those codes in Shopify come back the same way (pullCoupons).
 // Uses the same connection, on/off switch and retry timer as the product sync.
 import { randomUUID } from "node:crypto";
 import { collection } from "./store/index.js";
@@ -167,8 +168,9 @@ function run(couponId) {
         return { ok: true };
       }
       const shopifyId = await send(coupon, state);
+      const sent = shopifyId && (await findDiscount({ id: shopifyId, codes: [] }));
       const again = (await stateOf(couponId))?.rev !== state.rev; // edited again meanwhile: its own run follows
-      await saveState(couponId, { shopifyId, ...(again ? {} : { ...DONE, syncedAt: new Date().toISOString() }) });
+      await saveState(couponId, { shopifyId, seen: sent ? theirTerms(sent) : null, ...(again ? {} : { ...DONE, syncedAt: new Date().toISOString() }) });
       return { ok: true };
     } catch (err) {
       console.error("[shopify-coupons]", err.message);
@@ -204,10 +206,61 @@ export async function retryCoupons() {
   for (const s of await collection("shopify_coupons").find({})) if (["error", "waiting"].includes(s.status)) await run(s.couponId);
 }
 
+// ---------- Shopify -> website ----------
+
+/** "15% off when you buy 3 or more items" */
+function describe(t) {
+  const off = t.type === "flat" ? `₹${t.value} off` : `${t.value}% off`;
+  if (t.minOrder > 0) return `${off} orders above ₹${t.minOrder.toLocaleString("en-IN")}`;
+  if (t.minItems > 1) return `${off} when you buy ${t.minItems} or more items`;
+  return t.once ? `${off} your first order` : off;
+}
+
+/** Applies what was changed in Shopify to our coupons. Called inside the sync's queue. */
+export async function pullCoupons() {
+  if (!(await grantedScopes()).has(SCOPE)) return [];
+  const col = collection("coupons");
+  const nodes = await listDiscounts();
+  const log = [];
+  for (const c of await col.find({})) {
+    const state = await stateOf(c._id);
+    if (["waiting", "error"].includes(state?.status)) continue; // our own edit goes first
+    const node = nodes.find((n) => n.id === state?.shopifyId) ?? nodes.find((n) => theirTerms(n).code.toUpperCase() === terms(c).code);
+    if (!node) {
+      if (state?.seen && c.active !== false && !(await findDiscount({ id: state.shopifyId, codes: [] }))) {
+        await col.updateOne({ _id: c._id }, { active: false });
+        await saveState(c._id, { shopifyId: null, seen: null });
+        log.push({ field: `Coupon ${c.code}: active`, from: true, to: false });
+      }
+      continue;
+    }
+    const now = theirTerms(node);
+    if (now.other || now.type === "other") continue;
+    const seen = state?.seen;
+    if (!seen) {
+      await saveState(c._id, { status: "synced", shopifyId: node.id, seen: now }); // first look: only remember
+      continue;
+    }
+    const changed = Object.keys(now).filter((k) => now[k] !== seen[k]);
+    if (!changed.length) continue;
+    const field = { once: "firstOrderOnly" };
+    const set = Object.fromEntries(changed.map((k) => [field[k] ?? k, now[k]]));
+    if (set.code && (await col.findOne({ code: set.code }))) delete set.code;
+    // the description repeats the rules, so it has to change with them
+    if (changed.some((k) => ["type", "value", "minOrder", "minItems", "once"].includes(k))) set.description = describe(now);
+    for (const k of Object.keys(set)) {
+      if (c[k] === set[k]) delete set[k];
+      else log.push({ field: `Coupon ${c.code}: ${k}`, from: c[k], to: set[k] });
+    }
+    if (Object.keys(set).length) await col.updateOne({ _id: c._id }, set);
+    await saveState(c._id, { shopifyId: node.id, seen: now });
+  }
+  return log;
+}
+
 // ---------- compare screen ----------
 
-export async function compareCoupons() {
-  if (!(await grantedScopes()).has(SCOPE)) return { allowed: false, rows: [], onlyInShopify: [] };
+async function listDiscounts() {
   const nodes = [];
   let after = null;
   do {
@@ -218,7 +271,12 @@ export async function compareCoupons() {
     nodes.push(...page.nodes);
     after = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
   } while (after);
+  return nodes;
+}
 
+export async function compareCoupons() {
+  if (!(await grantedScopes()).has(SCOPE)) return { allowed: false, rows: [], onlyInShopify: [] };
+  const nodes = await listDiscounts();
   const [coupons, states] = await Promise.all([collection("coupons").find({}), collection("shopify_coupons").find({})]);
   const linked = new Set();
   const rows = coupons.map((c) => {

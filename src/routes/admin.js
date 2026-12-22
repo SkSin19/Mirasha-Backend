@@ -5,8 +5,9 @@ import { syncProducts } from "../store/seed.js";
 import { invalidateIndex } from "../ai/retriever.js";
 import { audit, diff, labelOf } from "../audit.js";
 import { ALLOWED_TYPES, saveUpload } from "../uploads.js";
+import { refreshSite } from "../site-refresh.js";
 import { compareCoupons, couponDeleted, couponSaved, pushCoupon } from "../shopify-coupons.js";
-import { compare, keepCurrentStock, noteEdit, pullProduct, pullStock, pushAll, pushDelete, pushEdit, pushNew, setSyncEnabled, syncEnabled } from "../shopify-sync.js";
+import { compare, keepCurrent, noteEdit, pullChanges, pullProduct, pushAll, pushDelete, pushEdit, pushNew, setSyncEnabled, syncEnabled } from "../shopify-sync.js";
 
 // Everything here is behind requireAdmin (session + allow-listed email). Non-admins get 404s.
 const router = Router();
@@ -159,9 +160,9 @@ router.put("/admin/shopify/sync", async (req, res) => {
   res.json({ enabled });
 });
 
-router.post("/admin/shopify/pull-stock", async (_req, res) => {
+router.post("/admin/shopify/pull", async (_req, res) => {
   if (!(await syncEnabled())) throw fail(400, "Turn the sync on first.");
-  res.json(await pullStock());
+  res.json(await pullChanges());
 });
 
 router.post("/admin/shopify/products/:id/push", async (req, res) => {
@@ -225,6 +226,12 @@ const RESOURCES = {
   knowledge: { required: ["title", "body"] },
 };
 
+// Any saved change shows on the website right away, instead of when its page cache runs out.
+router.use("/admin", (req, res, next) => {
+  if (req.method !== "GET") res.on("finish", () => res.statusCode < 400 && refreshSite());
+  next();
+});
+
 for (const [name, { unique, required, normalize = (d) => d }] of Object.entries(RESOURCES)) {
   router.get(`/admin/${name}`, async (_req, res) => {
     res.json({ items: await collection(name).find({}, { sort: { createdAt: -1 } }) });
@@ -243,7 +250,8 @@ for (const [name, { unique, required, normalize = (d) => d }] of Object.entries(
   });
 
   router.put(`/admin/${name}/:id`, async (req, res) => {
-    const { baseStock, ...body } = req.body ?? {}; // stock as it was when the editor opened
+    // sizes as they were when the editor opened (baseStock: sent by older versions of the site)
+    const { baseVariants, baseStock, ...body } = req.body ?? {};
     const doc = normalize(strip(body));
     if (unique && doc[unique]) {
       const clash = await collection(name).findOne({ [unique]: doc[unique] });
@@ -253,7 +261,7 @@ for (const [name, { unique, required, normalize = (d) => d }] of Object.entries(
     if (!before) throw fail(404, "Not found");
     let edited = false;
     if (name === "products") {
-      if (doc.variants) doc.variants = keepCurrentStock(doc.variants, before, baseStock);
+      if (doc.variants) doc.variants = keepCurrent(doc.variants, before, baseVariants ?? (baseStock && Object.fromEntries(Object.entries(baseStock).map(([sku, stock]) => [sku, { stock }]))));
       edited = await noteEdit(before, { ...before, ...doc });
     }
     const item = await collection(name).updateOne({ _id: req.params.id }, doc);
