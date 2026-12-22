@@ -7,7 +7,8 @@ import { audit, diff, labelOf } from "../audit.js";
 import { ALLOWED_TYPES, saveUpload } from "../uploads.js";
 import { refreshSite } from "../site-refresh.js";
 import { compareCoupons, couponDeleted, couponSaved, pushCoupon } from "../shopify-coupons.js";
-import { updateRating } from "./account.js";
+import { REVENUE_STATUSES, shopStats } from "../stats.js";
+import { deleteReview, setReviewStatus } from "../reviews.js";
 import { compare, keepCurrent, noteEdit, pullChanges, pullProduct, pushAll, pushDelete, pushEdit, pushNew, schedulePull, setSyncEnabled, syncEnabled } from "../shopify-sync.js";
 
 // Everything here is behind requireAdmin (session + allow-listed email). Non-admins get 404s.
@@ -19,37 +20,18 @@ const strip = ({ _id, createdAt, updatedAt, ...rest }) => rest;
 const pick = (doc, keys) => Object.fromEntries(keys.map((k) => [k, doc?.[k]]));
 
 const ORDER_STATUSES = ["pending_payment", "paid", "processing", "shipped", "delivered", "cancelled", "refunded"];
-const REVENUE_STATUSES = new Set(["paid", "processing", "shipped", "delivered"]);
 
 // ---------- dashboard ----------
 
+// Any saved change shows on the website right away, instead of when its page cache runs out.
+// This has to stay above the routes: it only sees requests for routes that come after it.
+router.use("/admin", (req, res, next) => {
+  if (req.method !== "GET" && !/^\/(orders|users|subscribers)\b/.test(req.path)) res.on("finish", () => res.statusCode < 400 && refreshSite());
+  next();
+});
+
 router.get("/admin/stats", async (_req, res) => {
-  const [orders, users, products] = await Promise.all([collection("orders").find({}), collection("users").find({}), collection("products").find({})]);
-  const paid = orders.filter((o) => REVENUE_STATUSES.has(o.status));
-  const days = [...Array(14)].map((_, i) => {
-    const d = new Date(Date.now() - (13 - i) * 86400000).toISOString().slice(0, 10);
-    const dayOrders = paid.filter((o) => o.createdAt.slice(0, 10) === d);
-    return { date: d, revenue: dayOrders.reduce((s, o) => s + o.total, 0), orders: dayOrders.length };
-  });
-  const sold = new Map();
-  for (const o of paid) for (const l of o.items) sold.set(l.name, (sold.get(l.name) ?? 0) + l.quantity);
-  res.json({
-    store: storeKind(),
-    revenue: paid.reduce((s, o) => s + o.total, 0),
-    orders: orders.length,
-    openRequests: orders.reduce((s, o) => s + (o.requests ?? []).filter((r) => r.status === "open").length, 0),
-    waitingReviews: await collection("reviews").count({ status: "waiting" }),
-    pendingOrders: orders.filter((o) => ["pending_payment", "paid", "processing"].includes(o.status)).length,
-    customers: users.length,
-    averageOrder: paid.length ? Math.round(paid.reduce((s, o) => s + o.total, 0) / paid.length) : 0,
-    lowStock: products
-      .flatMap((p) => p.variants.map((v) => ({ slug: p.slug, name: p.name, label: v.label, stock: v.stock })))
-      .filter((v) => v.stock < 20)
-      .sort((a, b) => a.stock - b.stock),
-    topProducts: [...sold.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([name, quantity]) => ({ name, quantity })),
-    daily: days,
-    recentOrders: orders.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)).slice(0, 6),
-  });
+  res.json({ store: storeKind(), ...(await shopStats()) });
 });
 
 // ---------- orders ----------
@@ -97,11 +79,16 @@ router.get("/admin/reviews", async (_req, res) => {
 router.patch("/admin/reviews/:id", async (req, res) => {
   const status = String(req.body?.status);
   if (!["approved", "hidden"].includes(status)) throw fail(400, "Unknown status");
-  const review = await collection("reviews").updateOne({ _id: req.params.id }, { status });
-  if (!review) throw fail(404, "Not found");
-  await updateRating(review.slug);
-  await audit(req, { action: "update", resource: "reviews", target: { id: review._id, label: review.product }, summary: `${status === "approved" ? "approved" : "hid"} a review of "${review.product}"` });
+  const review = await setReviewStatus(req.params.id, status);
+  await audit(req, { action: "update", resource: "reviews", target: { id: review._id, label: review.product }, summary: `${status === "approved" ? "showed" : "hid"} a review of "${review.product}"` });
   res.json({ review });
+});
+
+router.delete("/admin/reviews/:id", async (req, res) => {
+  const review = await deleteReview(req.params.id);
+  // the log keeps what was removed
+  await audit(req, { action: "delete", resource: "reviews", target: { id: review._id, label: review.product }, summary: `deleted ${review.name}'s ${review.rating}-star review of "${review.product}"${review.text ? `: "${review.text.slice(0, 200)}"` : ""}` });
+  res.json({ ok: true });
 });
 
 // ---------- customers ----------
@@ -253,12 +240,6 @@ const RESOURCES = {
   videos: { required: ["url"] },
   knowledge: { required: ["title", "body"] },
 };
-
-// Any saved change shows on the website right away, instead of when its page cache runs out.
-router.use("/admin", (req, res, next) => {
-  if (req.method !== "GET") res.on("finish", () => res.statusCode < 400 && refreshSite());
-  next();
-});
 
 for (const [name, { unique, required, normalize = (d) => d }] of Object.entries(RESOURCES)) {
   router.get(`/admin/${name}`, async (_req, res) => {

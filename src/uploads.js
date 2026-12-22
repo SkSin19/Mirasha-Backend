@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import mongoose from "mongoose";
@@ -33,7 +33,16 @@ export async function saveUpload(buffer, { contentType, filename, uploadedBy }) 
   return { id, url: `/api/uploads/${id}` };
 }
 
-/** { size, contentType, open(start, end) => readable } or null */
+/** The id in /api/uploads/<id>. */
+export const uploadId = (url) => String(url).split("/").pop();
+
+export async function deleteUpload(id) {
+  if (!(await findUpload(id))) return;
+  if (isDBConnected()) return bucket().delete(id);
+  for (const f of [id, `${id}.json`]) rmSync(join(DIR, f), { force: true });
+}
+
+/** { size, contentType, uploadedBy, open(start, end) => readable } or null */
 export async function findUpload(id) {
   if (!/^[0-9a-f-]{36}$/.test(id)) return null;
   if (isDBConnected()) {
@@ -42,11 +51,12 @@ export async function findUpload(id) {
     return {
       size: file.length,
       contentType: file.metadata?.contentType ?? "application/octet-stream",
+      uploadedBy: file.metadata?.uploadedBy,
       open: (start, end) => bucket().openDownloadStream(id, { start, end: end + 1 }),
     };
   }
   const path = join(DIR, id);
   if (!existsSync(path)) return null;
   const meta = JSON.parse(readFileSync(`${path}.json`, "utf8"));
-  return { size: statSync(path).size, contentType: meta.contentType, open: (start, end) => createReadStream(path, { start, end }) };
+  return { size: statSync(path).size, contentType: meta.contentType, uploadedBy: meta.uploadedBy, open: (start, end) => createReadStream(path, { start, end }) };
 }

@@ -13,9 +13,13 @@ export const settings = {
   supportPhone: "+91 98994 91916",
   freeShippingAbove: 499,
   shippingFee: 49,
-  dispatchNote: "Ships within 24 hours",
-  deliveryNote: "Delivered in 2-5 working days across India",
-  returnNote: "7-day returns on unopened products",
+  // delivery and return times: empty until the shop fills them in under Settings
+  dispatchNote: "",
+  deliveryNote: "",
+  returnNote: "",
+  returnWindow: "",
+  damageWindow: "",
+  refundTime: "",
   popup: {
     active: true, eyebrow: "Welcome to Mirasha", title: "10% off your first order", text: "Use this code when you check out.", code: "WELCOME10",
     button: "Shop now", link: "/shop", image: "", delay: 3, repeat: "daily",
@@ -55,17 +59,9 @@ export const videos = [
   { kind: "instagram", url: "https://www.instagram.com/reel/CxlNxEWySZW/", title: "Mirasha on Instagram", active: true, order: 5 },
 ];
 
-// Extra knowledge for the AI assistant (shipping, returns, brand). Products and blog posts
-// are indexed automatically; add more documents from the admin panel.
+// Extra knowledge for the AI assistant (brand, contact). Products and blog posts
+// are indexed automatically, and so are the policies; add more documents from the admin panel.
 export const knowledge = [
-  {
-    title: "Shipping and delivery",
-    body: "Mirasha delivers across India. Delivery is free on orders above ₹499; below that a ₹49 shipping fee applies. Orders are usually dispatched within 24 hours and delivered in 2–5 working days depending on the pincode.",
-  },
-  {
-    title: "Returns and refunds",
-    body: "Unopened products can be returned within 7 days of delivery. If a product arrives damaged, contact support with a photo within 48 hours and we will replace it. Refunds go back to the original payment method within 5–7 working days. (Placeholder policy - confirm with Mirasha.)",
-  },
   {
     title: "About Mirasha",
     body: "Mirasha - The Art of Inner Harmony - is a premium Ayurvedic and modern wellness brand from Delhi NCR, India. The range includes Shilajit resin, honey sticks and gummies, multivitamin and magnesium gummies, collagen and vitamin B12 capsules, apple cider vinegar and ACV moringa dissolving tablets, rosemary oil, sea buckthorn juice and sugar-free powder, plus money-saving combos.",

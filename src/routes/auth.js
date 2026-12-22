@@ -5,6 +5,8 @@ import { audit } from "../audit.js";
 import { adminPath, clearSession, hashPassword, isAdminEmail, publicUser, requireUser, setSession, verifyPassword } from "../auth.js";
 import { checkOtp, cleanPhone, otpEnabled, phoneTicket, readTicket, sendOtp } from "../otp.js";
 import { cleanAddresses, saveAddress } from "../addresses.js";
+import { deleteReview } from "../reviews.js";
+import { refreshSite } from "../site-refresh.js";
 import { claimOrders, detailsForPhone } from "../orders.js";
 
 const router = Router();
@@ -167,12 +169,15 @@ router.post("/auth/signout-others", requireUser, async (req, res) => {
   res.json(sessionPayload(user));
 });
 
-/** Deletes the account. Orders stay in the shop's books, as tax law requires. */
+/** Deletes the account and the reviews and photos it posted. Orders stay in the shop's books, as tax law requires. */
 router.post("/auth/delete", authLimiter, requireUser, async (req, res) => {
   if (isAdminEmail(req.user.email)) throw fail(403, "Admin accounts can't be deleted here.");
   if (!(await verifyPassword(String(req.body?.password ?? ""), req.user.passwordHash))) throw fail(400, "Incorrect password. Please try again.");
   const listed = await collection("subscribers").findOne({ email: req.user.email });
   if (listed) await collection("subscribers").deleteOne({ _id: listed._id });
+  const posted = await collection("reviews").find({ userId: req.user._id });
+  for (const r of posted) await deleteReview(r._id);
+  if (posted.length) void refreshSite();
   await collection("users").deleteOne({ _id: req.user._id });
   clearSession(res);
   res.json({ ok: true });

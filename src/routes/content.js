@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { collection } from "../store/index.js";
 import { findUpload } from "../uploads.js";
+import { publicReviews } from "../reviews.js";
 import { shopPolicies } from "../shopify.js";
 
 const router = Router();
@@ -8,7 +9,7 @@ const router = Router();
 const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0);
 
 // Settings that are safe to expose publicly.
-const PUBLIC_SETTINGS = ["siteName", "domain", "whatsappNumber", "whatsappMessage", "instagramUrl", "supportEmail", "supportPhone", "freeShippingAbove", "shippingFee", "businessName", "businessAddress", "gstin", "fssai", "grievanceOfficer", "supportHours", "dispatchNote", "deliveryNote", "returnNote"];
+const PUBLIC_SETTINGS = ["siteName", "domain", "whatsappNumber", "whatsappMessage", "instagramUrl", "supportEmail", "supportPhone", "freeShippingAbove", "shippingFee", "businessName", "businessAddress", "gstin", "fssai", "grievanceOfficer", "supportHours", "dispatchNote", "deliveryNote", "returnNote", "returnWindow", "damageWindow", "refundTime"];
 
 router.get("/settings", async (_req, res) => {
   const s = (await collection("settings").findOne({ key: "site" })) ?? {};
@@ -35,8 +36,7 @@ router.get("/policies", async (_req, res) => {
 });
 
 router.get("/products/:slug/reviews", async (req, res) => {
-  const reviews = await collection("reviews").find({ slug: req.params.slug, status: "approved" }, { sort: { at: -1 } });
-  res.json({ reviews: reviews.slice(0, 100).map(({ _id, name, rating, title, text, at }) => ({ _id, name, rating, title, text, at })) });
+  res.json({ reviews: await publicReviews(req.params.slug) });
 });
 
 router.get("/offers", async (_req, res) => {

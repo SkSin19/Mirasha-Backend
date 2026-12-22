@@ -1,14 +1,17 @@
 // What a signed-in customer sees and does on the account page: orders, requests, reviews.
-import { Router } from "express";
+import express, { Router } from "express";
 import rateLimit from "express-rate-limit";
 import { randomUUID } from "node:crypto";
 import { collection } from "../store/index.js";
 import { requireUser } from "../auth.js";
 import { publicOrder, REQUEST_TYPES } from "../orders.js";
+import { boughtBy, isPublic, photoType, publicReview, savePhoto, saveReview } from "../reviews.js";
 
 const router = Router();
 const fail = (status, message) => Object.assign(new Error(message), { status });
-const writeLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: true, legacyHeaders: false, message: { error: "Too many requests - try again in a few minutes." } });
+const limiter = (limit) => rateLimit({ windowMs: 15 * 60 * 1000, limit, standardHeaders: true, legacyHeaders: false, message: { error: "Too many requests - try again in a few minutes." } });
+const writeLimiter = limiter(20);
+const photoLimiter = limiter(40);
 
 router.use("/account", requireUser);
 
@@ -39,35 +42,24 @@ router.post("/account/orders/:id/requests", writeLimiter, async (req, res) => {
 
 // ---------- reviews ----------
 
+/** Their own reviews, and what they may review. */
 router.get("/account/reviews", async (req, res) => {
   const reviews = await collection("reviews").find({ userId: req.user._id });
-  res.json({ reviews: reviews.map(({ slug, rating, title, text, status }) => ({ slug, rating, title, text, status })) });
+  res.json({ reviews: reviews.map((r) => ({ ...publicReview(r), slug: r.slug, hidden: !isPublic(r) })), bought: [...(await boughtBy(req.user._id))] });
 });
 
-/** Only for products this customer has bought. Shown on the site after an admin approves it. */
+/** One photo for a review: the raw image as the request body. */
+router.post("/account/review-photos", photoLimiter, express.raw({ type: () => true, limit: "6mb" }), async (req, res) => {
+  const type = Buffer.isBuffer(req.body) ? photoType(req.body) : null;
+  if (!type) throw fail(415, "Please add a JPG, PNG or WebP photo.");
+  if (!(await boughtBy(req.user._id)).size) throw fail(403, "Only customers who bought a product can add photos.");
+  res.status(201).json({ url: await savePhoto(req.user, req.body, type) });
+});
+
+/** Only for products this customer has bought; writing again replaces the earlier review. */
 router.post("/account/reviews", writeLimiter, async (req, res) => {
-  const slug = String(req.body?.slug ?? "");
-  const rating = Math.round(Number(req.body?.rating));
-  const text = String(req.body?.text ?? "").trim().slice(0, 2000);
-  if (!(rating >= 1 && rating <= 5)) throw fail(400, "Please choose 1 to 5 stars.");
-  if (text.length < 5) throw fail(400, "Please write a few words about the product.");
-  const orders = await collection("orders").find({ userId: req.user._id });
-  if (!orders.some((o) => ["paid", "processing", "shipped", "delivered"].includes(o.status) && o.items.some((i) => i.slug === slug))) throw fail(403, "Only customers who bought this product can review it.");
-  const product = await collection("products").findOne({ slug });
-  if (!product) throw fail(404, "Product not found");
-  const doc = { slug, product: product.name, userId: req.user._id, name: req.user.name.split(" ")[0], rating, title: String(req.body?.title ?? "").trim().slice(0, 120), text, status: "waiting", at: new Date().toISOString() };
-  const existing = await collection("reviews").findOne({ userId: req.user._id, slug });
-  if (existing) await collection("reviews").updateOne({ _id: existing._id }, doc);
-  else await collection("reviews").insertOne(doc);
-  if (existing?.status === "approved") await updateRating(slug);
-  res.status(201).json({ ok: true });
+  const review = await saveReview(req.user, req.body);
+  res.status(201).json({ review: { ...publicReview(review), slug: review.slug, hidden: !isPublic(review) } });
 });
-
-/** A product's stars come only from approved customer reviews. */
-export async function updateRating(slug) {
-  const list = await collection("reviews").find({ slug, status: "approved" });
-  const rating = list.length ? Math.round((list.reduce((s, r) => s + r.rating, 0) / list.length) * 10) / 10 : 0;
-  await collection("products").updateOne({ slug }, { rating, reviewCount: list.length });
-}
 
 export default router;

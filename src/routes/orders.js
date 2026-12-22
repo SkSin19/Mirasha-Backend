@@ -37,6 +37,7 @@ async function applyCoupon(code, cart) {
 // Prices are always recomputed here from the catalogue - never trust client totals.
 export async function priceCart(items = [], { couponCode, user } = {}) {
   if (!Array.isArray(items) || items.length === 0) throw fail(400, "Cart is empty");
+  if (!items.every((i) => i && typeof i.slug === "string" && typeof i.sku === "string")) throw fail(400, "Something in your cart isn't valid. Please remove it and add it again.");
 
   const products = await getProductsBySlugs([...new Set(items.map((i) => i.slug))]);
   const lines = items.map(({ slug, sku, quantity }) => {

@@ -1,10 +1,11 @@
 import { collection } from "../store/index.js";
+import { forgetPolicies, siteGuide } from "./site-guide.js";
 import { expand, tokenize } from "./semantic.js";
 
 /*
  * Retrieval for the chat assistant (the "R" in RAG).
  *
- * Today: a BM25 index, searched by meaning (./semantic.js: synonyms, Hindi words, typos), over products, blog sections and admin-managed knowledge
+ * Today: a BM25 index, searched by meaning (./semantic.js: synonyms, Hindi words, typos), over products, blog sections, how the website works (./site-guide.js) and admin-managed knowledge
  * documents, rebuilt from the store at most once a minute.
  *
  * Later (embeddings): keep `retrieve(query, k)` as the only entry point. Store a vector per
@@ -14,17 +15,18 @@ import { expand, tokenize } from "./semantic.js";
  */
 
 async function buildChunks() {
-  const [products, posts, knowledge] = await Promise.all([
+  const [products, posts, knowledge, guide] = await Promise.all([
     collection("products").find({}),
     collection("posts").find({ published: true }),
     collection("knowledge").find({}),
+    siteGuide(),
   ]);
   const chunks = [];
   for (const p of products.filter((x) => x.isActive !== false)) {
     const v = p.variants?.[0];
     chunks.push({
       id: `product:${p.slug}`,
-      source: { type: "product", title: p.name, url: `/products/${p.slug}` },
+      source: { type: "product", title: p.name, slug: p.slug },
       text: [
         `${p.name}${p.isCombo ? " (combo)" : ""} - ${p.tagline}.`,
         p.description,
@@ -42,14 +44,15 @@ async function buildChunks() {
     for (const [i, s] of (post.sections ?? []).entries()) {
       chunks.push({
         id: `post:${post.slug}:${i}`,
-        source: { type: "article", title: post.title, url: `/blog/${post.slug}` },
+        source: { type: "article", title: post.title, slug: post.slug },
         text: [`${post.title} - ${s.heading}.`, ...(s.body ?? []), ...(s.points ?? []).map((pt) => `• ${pt}`)].join(" "),
       });
     }
   }
   for (const k of knowledge) {
-    chunks.push({ id: `kb:${k._id}`, source: { type: "info", title: k.title }, text: `${k.title}. ${k.body}` });
+    chunks.push({ id: `kb:${k._id}`, source: { type: "info", title: k.title }, text: `${k.title}. ${String(k.body).replace(/\s*\(Placeholder[^)]*\)/i, "")}` });
   }
+  for (const g of guide) chunks.push({ id: `guide:${g.title}`, source: { type: "guide", title: g.title, pages: g.pages }, text: `${g.title}. ${g.text}` });
   return chunks;
 }
 
@@ -75,12 +78,13 @@ async function getIndex() {
   return cache.idx;
 }
 
-/** Returns the k most relevant chunks for a query: [{ text, source, score }]. */
-export async function retrieve(query, k = 6) {
+/** Returns the k most relevant chunks for a query: [{ text, source, score }]. `types` keeps only those kinds. */
+export async function retrieve(query, k = 6, types) {
   const { docs, df, avgLen, n, vocab } = await getIndex();
   const q = expand(query, vocab);
   const K1 = 1.4, B = 0.75;
   return docs
+    .filter((d) => !types || types.includes(d.chunk.source.type))
     .map((d) => {
       let score = 0;
       for (const [t, much] of q) {
@@ -98,4 +102,5 @@ export async function retrieve(query, k = 6) {
 
 export function invalidateIndex() {
   cache = { at: 0, idx: null };
+  forgetPolicies();
 }
