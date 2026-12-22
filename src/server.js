@@ -5,10 +5,11 @@ import morgan from "morgan";
 import cookieParser from "cookie-parser";
 import { connectDB } from "./config/db.js";
 import { storeKind } from "./store/index.js";
-import { seedIfEmpty } from "./store/seed.js";
+import { addNewSettings, adoptCategoryText, seedIfEmpty } from "./store/seed.js";
 import { attachUser, ensureAdminAccounts } from "./auth.js";
 import productRoutes from "./routes/products.js";
 import orderRoutes from "./routes/orders.js";
+import accountRoutes from "./routes/account.js";
 import authRoutes from "./routes/auth.js";
 import contentRoutes from "./routes/content.js";
 import adminRoutes from "./routes/admin.js";
@@ -16,6 +17,7 @@ import chatRoutes from "./routes/chat.js";
 import newsletterRoutes from "./routes/newsletter.js";
 import shopifyRoutes, { shopifyWebhook } from "./routes/shopify.js";
 import { shopifyEnabled } from "./shopify.js";
+import { renumberOrders } from "./orders.js";
 import { startSync } from "./shopify-sync.js";
 import { notFound, errorHandler } from "./middleware/error.js";
 
@@ -40,6 +42,7 @@ app.use("/api", productRoutes);
 app.use("/api", orderRoutes);
 app.use("/api", shopifyRoutes);
 app.use("/api", authRoutes);
+app.use("/api", accountRoutes);
 app.use("/api", contentRoutes);
 app.use("/api", chatRoutes);
 app.use("/api", newsletterRoutes);
@@ -50,6 +53,13 @@ app.use(errorHandler);
 
 await connectDB();
 await seedIfEmpty();
+await addNewSettings();
+await adoptCategoryText();
 await ensureAdminAccounts();
+await renumberOrders();
 startSync();
-app.listen(PORT, () => console.log(`[api] listening on http://localhost:${PORT} (store: ${storeKind()}, checkout: ${shopifyEnabled() ? "shopify" : "internal"})`));
+const server = app.listen(PORT, () => console.log(`[api] listening on http://localhost:${PORT} (store: ${storeKind()}, checkout: ${shopifyEnabled() ? "shopify" : "internal"})`));
+// Hosts and the website reuse open connections. Node's default closes them after 5 idle seconds,
+// and a request sent at that very moment fails.
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;

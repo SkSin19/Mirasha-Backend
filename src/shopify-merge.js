@@ -2,6 +2,8 @@
 // product. `seen` is Shopify's product as it was then: a field that differs from `seen` was
 // edited in Shopify; a field that doesn't is left alone, whatever the website says.
 
+import { readFields } from "./shopify-fields.js";
+
 const norm = (s) => String(s ?? "").trim().toLowerCase().replace(/\s+/g, " ");
 
 /** Pairs our sizes with Shopify's: explicit id, SKU, name, or the only one on both sides. */
@@ -31,6 +33,10 @@ export function snapshot(node) {
     handle: node.handle,
     status: node.status,
     html: node.descriptionHtml ?? "",
+    vendor: node.vendor ?? "",
+    type: node.productType ?? "",
+    tags: node.tags ?? [],
+    fields: readFields(node),
     media: node.media.nodes.filter((m) => m.mediaContentType === "IMAGE").map((m) => ({ id: m.id, url: m.image?.url ?? null })),
     variants: node.variants.nodes.map((v) => ({ id: v.id, sku: v.sku ?? "", title: v.title, price: Number(v.price), cap: Number(v.compareAtPrice ?? 0) })),
   };
@@ -121,6 +127,15 @@ export function mergeProduct(p, now, seen, { pending = new Set(), imported = fal
     const a = parseDescription(seen.html);
     const b = parseDescription(now.html);
     for (const k of Object.keys(b)) if (!same(a[k], b[k])) set[k] = b[k];
+  }
+  // (older snapshots don't have these yet: then this look only remembers them)
+  if (!pending.has("kind")) {
+    if (seen.vendor !== undefined && now.vendor !== seen.vendor && now.vendor) set.brand = now.vendor;
+    if (seen.type !== undefined && now.type !== seen.type) set.form = now.type;
+  }
+  if (seen.tags && !pending.has("tags") && !same(now.tags, seen.tags)) {
+    const has = (list, t) => list.some((x) => norm(x) === norm(t));
+    set.tags = [...(p.tags ?? []).filter((t) => !has(seen.tags, t) || has(now.tags, t)), ...now.tags.filter((t) => !has(seen.tags, t) && !has(p.tags ?? [], t))];
   }
   const ids = (s) => s.media.map((m) => m.id);
   if (seen.sentImages) {

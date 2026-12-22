@@ -7,7 +7,8 @@ import { audit, diff, labelOf } from "../audit.js";
 import { ALLOWED_TYPES, saveUpload } from "../uploads.js";
 import { refreshSite } from "../site-refresh.js";
 import { compareCoupons, couponDeleted, couponSaved, pushCoupon } from "../shopify-coupons.js";
-import { compare, keepCurrent, noteEdit, pullChanges, pullProduct, pushAll, pushDelete, pushEdit, pushNew, setSyncEnabled, syncEnabled } from "../shopify-sync.js";
+import { updateRating } from "./account.js";
+import { compare, keepCurrent, noteEdit, pullChanges, pullProduct, pushAll, pushDelete, pushEdit, pushNew, schedulePull, setSyncEnabled, syncEnabled } from "../shopify-sync.js";
 
 // Everything here is behind requireAdmin (session + allow-listed email). Non-admins get 404s.
 const router = Router();
@@ -36,6 +37,8 @@ router.get("/admin/stats", async (_req, res) => {
     store: storeKind(),
     revenue: paid.reduce((s, o) => s + o.total, 0),
     orders: orders.length,
+    openRequests: orders.reduce((s, o) => s + (o.requests ?? []).filter((r) => r.status === "open").length, 0),
+    waitingReviews: await collection("reviews").count({ status: "waiting" }),
     pendingOrders: orders.filter((o) => ["pending_payment", "paid", "processing"].includes(o.status)).length,
     customers: users.length,
     averageOrder: paid.length ? Math.round(paid.reduce((s, o) => s + o.total, 0) / paid.length) : 0,
@@ -55,7 +58,7 @@ router.get("/admin/orders", async (req, res) => {
   const { status, q } = req.query;
   const needle = String(q ?? "").toLowerCase();
   const orders = (await collection("orders").find(status ? { status } : {}, { sort: { createdAt: -1 } })).filter(
-    (o) => !needle || [o.orderNumber, o.customer?.name, o.customer?.email, o.customer?.phone].some((s) => s?.toLowerCase().includes(needle))
+    (o) => !needle || [o.orderNumber, o.shopifyNumber, o.customer?.name, o.customer?.email, o.customer?.phone].some((s) => s?.toLowerCase().includes(needle))
   );
   res.json({ orders, statuses: ORDER_STATUSES });
 });
@@ -66,8 +69,16 @@ router.patch("/admin/orders/:id", async (req, res) => {
   const set = {};
   if (req.body?.status) {
     if (!ORDER_STATUSES.includes(req.body.status)) throw fail(400, "Unknown status");
+    if (order.source === "shopify" && !(req.body.status === "delivered" && order.status === "shipped")) throw fail(400, "This order's status comes from Shopify. Here you can only mark a shipped order as delivered.");
     set.status = req.body.status;
     set.timeline = [...(order.timeline ?? []), { status: req.body.status, at: new Date().toISOString(), by: req.user.email }];
+  }
+  // answer to a customer's cancel / return / help request
+  if (req.body?.request) {
+    const { id, status, reply } = req.body.request;
+    if (!["open", "accepted", "declined", "done"].includes(status)) throw fail(400, "Unknown answer");
+    if (!(order.requests ?? []).some((r) => r.id === id)) throw fail(404, "Request not found");
+    set.requests = order.requests.map((r) => (r.id === id ? { ...r, status, reply: String(reply ?? "").trim().slice(0, 1000), answeredBy: req.user.email, answeredAt: new Date().toISOString() } : r));
   }
   if (typeof req.body?.trackingNumber === "string") set.trackingNumber = req.body.trackingNumber.trim();
   if (typeof req.body?.note === "string") set.adminNote = req.body.note;
@@ -75,6 +86,22 @@ router.patch("/admin/orders/:id", async (req, res) => {
   const { timeline, ...logged } = set;
   await audit(req, { action: "update", resource: "orders", target: { id: order._id, label: order.orderNumber }, changes: diff(pick(order, Object.keys(logged)), logged) });
   res.json({ order: updated });
+});
+
+// ---------- product reviews written by customers ----------
+
+router.get("/admin/reviews", async (_req, res) => {
+  res.json({ items: await collection("reviews").find({}, { sort: { at: -1 } }) });
+});
+
+router.patch("/admin/reviews/:id", async (req, res) => {
+  const status = String(req.body?.status);
+  if (!["approved", "hidden"].includes(status)) throw fail(400, "Unknown status");
+  const review = await collection("reviews").updateOne({ _id: req.params.id }, { status });
+  if (!review) throw fail(404, "Not found");
+  await updateRating(review.slug);
+  await audit(req, { action: "update", resource: "reviews", target: { id: review._id, label: review.product }, summary: `${status === "approved" ? "approved" : "hid"} a review of "${review.product}"` });
+  res.json({ review });
 });
 
 // ---------- customers ----------
@@ -219,7 +246,8 @@ const INDEXED = new Set(["products", "posts", "knowledge"]); // changes refresh 
 const RESOURCES = {
   products: { unique: "slug", required: ["slug", "name", "category", "variants"] },
   offers: { required: ["title"] },
-  coupons: { unique: "code", required: ["code", "type", "value"], normalize: (d) => ({ ...d, code: d.code ? String(d.code).toUpperCase().trim() : d.code }) },
+  categories: { unique: "slug", required: ["slug", "name"] },
+  coupons: { unique: "code", required: ["code", "type", "value"], normalize: (d) => (d.code ? { ...d, code: String(d.code).toUpperCase().trim() } : d) },
   posts: { unique: "slug", required: ["slug", "title"] },
   testimonials: { required: ["name", "quote"] },
   videos: { required: ["url"] },
@@ -244,8 +272,9 @@ for (const [name, { unique, required, normalize = (d) => d }] of Object.entries(
     if (unique && (await collection(name).findOne({ [unique]: doc[unique] }))) throw fail(409, `${unique} "${doc[unique]}" already exists`);
     const item = await collection(name).insertOne(doc);
     if (INDEXED.has(name)) invalidateIndex();
+    if (name === "categories") schedulePull();
     await audit(req, { action: "create", resource: name, target: { id: item._id, label: labelOf(item) }, changes: diff({}, item) });
-    const shopify = name === "products" ? await pushNew(item) : name === "coupons" ? await couponSaved(item) : null;
+    const shopify = name === "products" ? await pushNew(item).finally(schedulePull) : name === "coupons" ? await couponSaved(item) : null;
     res.status(201).json({ item, ...(shopify && { shopify }) });
   });
 
@@ -266,6 +295,8 @@ for (const [name, { unique, required, normalize = (d) => d }] of Object.entries(
     }
     const item = await collection(name).updateOne({ _id: req.params.id }, doc);
     if (INDEXED.has(name)) invalidateIndex();
+    // categories and the home screen are collections in Shopify
+    if (name === "categories" || (name === "products" && ["category", "collections", "onHome", "isBestseller"].some((k) => k in doc))) schedulePull();
     const changes = diff(pick(before, Object.keys(doc)), doc);
     if (changes.length) await audit(req, { action: "update", resource: name, target: { id: item._id, label: labelOf(item) }, changes });
     const shopify = edited ? await pushEdit(item._id) : name === "coupons" ? await couponSaved(item, before) : null;
@@ -274,6 +305,7 @@ for (const [name, { unique, required, normalize = (d) => d }] of Object.entries(
 
   router.delete(`/admin/${name}/:id`, async (req, res) => {
     const before = await collection(name).findOne({ _id: req.params.id });
+    if (name === "categories" && before?.shopifyId && !before.removed) throw fail(400, "Delete this collection in Shopify (Products -> Collections); it then disappears here too.");
     if (!before || !(await collection(name).deleteOne({ _id: req.params.id }))) throw fail(404, "Not found");
     if (INDEXED.has(name)) invalidateIndex();
     await audit(req, { action: "delete", resource: name, target: { id: before._id, label: labelOf(before) }, changes: diff(before, {}) });
@@ -311,6 +343,14 @@ router.put("/admin/page-content", async (req, res) => {
   }
   if (logged.length) {
     await audit(req, { action: "update", resource: "page-content", target: { label: "Site text" }, changes: diff(Object.fromEntries(logged.map((c) => [c.field, c.from])), Object.fromEntries(logged.map((c) => [c.field, c.to]))), summary: `edited ${logged.length} text item${logged.length === 1 ? "" : "s"} on the site` });
+  }
+  // a category's name or description typed on the page is the category's own, so Shopify gets it too
+  for (const { field, to } of logged) {
+    const [, slug, part] = /^category\.([\w-]+)\.(name|description)$/.exec(field) ?? [];
+    if (!slug || typeof changes[field] !== "string") continue;
+    await collection("categories").updateOne({ slug }, { [part]: to });
+    await col.deleteOne({ key: field });
+    schedulePull();
   }
   const all = await col.find({});
   res.json({ content: Object.fromEntries(all.map((d) => [d.key, d.value])), changed: logged.length });

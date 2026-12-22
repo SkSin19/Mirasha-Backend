@@ -1,8 +1,9 @@
 import { Router } from "express";
-import { randomUUID } from "node:crypto";
 import { collection } from "../store/index.js";
 import { getProductsBySlugs } from "../repositories/productRepo.js";
 import { requireUser } from "../auth.js";
+import { nextOrderNumber } from "../orders.js";
+import { saveAddress } from "../addresses.js";
 
 const router = Router();
 
@@ -13,17 +14,24 @@ async function shippingRules() {
   return { freeAbove: s.freeShippingAbove ?? 499, fee: s.shippingFee ?? 49 };
 }
 
+const savingOf = (coupon, subtotal) => (coupon.type === "flat" ? Math.min(coupon.value, subtotal) : Math.round((subtotal * coupon.value) / 100));
+
+/** Why this coupon can't be used on this cart, or null when it can. */
+async function couponProblem(coupon, { subtotal, itemCount, user }) {
+  if (subtotal < (coupon.minOrder ?? 0)) return `Add items worth ₹${coupon.minOrder - subtotal} more to use ${coupon.code}`;
+  if (itemCount < (coupon.minItems ?? 0)) return `${coupon.code} needs at least ${coupon.minItems} items in your cart`;
+  if (coupon.firstOrderOnly && user && (await collection("orders").count({ userId: user._id })) > 0) return `${coupon.code} is only valid on your first order`;
+  return null;
+}
+
 /** Validates a coupon against the priced cart. Returns { coupon, discount } or throws. */
-async function applyCoupon(code, { subtotal, itemCount, user }) {
+async function applyCoupon(code, cart) {
   const coupon = await collection("coupons").findOne({ code: String(code).trim().toUpperCase() });
-  if (!coupon || !coupon.active) throw fail(400, "This coupon code isn't valid");
-  if (subtotal < (coupon.minOrder ?? 0)) throw fail(400, `Add items worth ₹${coupon.minOrder - subtotal} more to use ${coupon.code}`);
-  if (itemCount < (coupon.minItems ?? 0)) throw fail(400, `${coupon.code} needs at least ${coupon.minItems} items in your cart`);
-  if (coupon.firstOrderOnly && user && (await collection("orders").count({ userId: user._id })) > 0) {
-    throw fail(400, `${coupon.code} is only valid on your first order`);
-  }
-  const discount = coupon.type === "flat" ? Math.min(coupon.value, subtotal) : Math.round((subtotal * coupon.value) / 100);
-  return { coupon: { code: coupon.code, description: coupon.description }, discount };
+  if (!coupon) throw Object.assign(fail(400, "This coupon code isn't valid"), { code: "unknown_coupon" });
+  if (!coupon.active) throw fail(400, "This coupon code isn't valid");
+  const problem = await couponProblem(coupon, cart);
+  if (problem) throw fail(400, problem);
+  return { coupon: { code: coupon.code, description: coupon.description }, discount: savingOf(coupon, cart.subtotal) };
 }
 
 // Prices are always recomputed here from the catalogue - never trust client totals.
@@ -53,13 +61,32 @@ router.post("/cart/quote", async (req, res) => {
   res.json(await priceCart(req.body?.items, { couponCode: req.body?.couponCode, user: req.user }));
 });
 
+/** Every coupon a shopper may see, with what it saves on this cart or why it can't be used. Best first. */
+router.post("/cart/coupons", async (req, res) => {
+  const { subtotal, items } = await priceCart(req.body?.items);
+  const cart = { subtotal, itemCount: items.reduce((s, l) => s + l.quantity, 0), user: req.user };
+  const coupons = (await collection("coupons").find({ active: true })).filter((c) => !c.hidden);
+  const list = await Promise.all(
+    coupons.map(async (c) => {
+      const reason = await couponProblem(c, cart);
+      return { code: c.code, description: c.description ?? "", applicable: !reason, reason, saves: reason ? 0 : savingOf(c, subtotal) };
+    })
+  );
+  res.json({ coupons: list.sort((a, b) => b.saves - a.saves) });
+});
+
+router.get("/coupons", async (_req, res) => {
+  const coupons = (await collection("coupons").find({ active: true })).filter((c) => !c.hidden);
+  res.json({ coupons: coupons.map((c) => ({ code: c.code, description: c.description ?? "" })) });
+});
+
 // Buying requires an account (the storefront also sends signed-out shoppers to /login first).
 router.post("/orders", requireUser, async (req, res) => {
   const quote = await priceCart(req.body?.items, { couponCode: req.body?.couponCode, user: req.user });
   const { customer, shippingAddress } = req.body ?? {};
   if (!customer?.name || !customer?.phone || !shippingAddress?.line1 || !shippingAddress?.pincode) throw fail(400, "Please complete your contact and delivery details");
   const order = await collection("orders").insertOne({
-    orderNumber: `MIR-${Date.now().toString(36).toUpperCase()}-${randomUUID().slice(0, 4).toUpperCase()}`,
+    orderNumber: await nextOrderNumber(),
     ...quote,
     userId: req.user?._id ?? null,
     customer: { name: String(customer.name), email: String(customer.email ?? ""), phone: String(customer.phone) },
@@ -68,9 +95,12 @@ router.post("/orders", requireUser, async (req, res) => {
     timeline: [{ status: "pending_payment", at: new Date().toISOString() }],
   });
 
+  // what they typed to order stays on their account until they remove it
+  const saved = await saveAddress(req.user._id, { ...shippingAddress, name: customer.name, phone: customer.phone }).catch(() => null);
+
   // TODO(payments): create a Razorpay order for `order.total * 100` paise here and
   // return its id to the client; mark the order paid from the verified webhook.
-  res.status(201).json({ order });
+  res.status(201).json({ order, addressId: saved?.id ?? null });
 });
 
 export default router;

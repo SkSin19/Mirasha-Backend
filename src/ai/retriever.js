@@ -1,9 +1,10 @@
 import { collection } from "../store/index.js";
+import { expand, tokenize } from "./semantic.js";
 
 /*
  * Retrieval for the chat assistant (the "R" in RAG).
  *
- * Today: a BM25 keyword index over products, blog sections and admin-managed knowledge
+ * Today: a BM25 index, searched by meaning (./semantic.js: synonyms, Hindi words, typos), over products, blog sections and admin-managed knowledge
  * documents, rebuilt from the store at most once a minute.
  *
  * Later (embeddings): keep `retrieve(query, k)` as the only entry point. Store a vector per
@@ -11,18 +12,6 @@ import { collection } from "../store/index.js";
  * query, rank by cosine similarity, and optionally blend with the BM25 score below
  * (hybrid search). Nothing outside this file needs to change.
  */
-
-const STOP = new Set("a an and are as at be by can do does for from has have how i in is it its me my of on or our should the this to was what when which who why will with you your".split(" "));
-
-const tokenize = (text) =>
-  String(text)
-    .toLowerCase()
-    .normalize("NFKD")
-    .replace(/[^a-z0-9\s]/g, " ")
-    .split(/\s+/)
-    .filter((t) => t.length > 1 && !STOP.has(t))
-    // crude stemming so "gummies"/"gummy", "benefits"/"benefit" match
-    .map((t) => t.replace(/(ies)$/, "y").replace(/(es|s)$/, ""));
 
 async function buildChunks() {
   const [products, posts, knowledge] = await Promise.all([
@@ -75,7 +64,7 @@ function index(chunks) {
   const df = new Map();
   for (const d of docs) for (const t of d.tf.keys()) df.set(t, (df.get(t) ?? 0) + 1);
   const avgLen = docs.reduce((s, d) => s + d.len, 0) / Math.max(1, docs.length);
-  return { docs, df, avgLen, n: docs.length };
+  return { docs, df, avgLen, n: docs.length, vocab: new Set(df.keys()) };
 }
 
 let cache = { at: 0, idx: null };
@@ -88,17 +77,17 @@ async function getIndex() {
 
 /** Returns the k most relevant chunks for a query: [{ text, source, score }]. */
 export async function retrieve(query, k = 6) {
-  const { docs, df, avgLen, n } = await getIndex();
-  const q = [...new Set(tokenize(query))];
+  const { docs, df, avgLen, n, vocab } = await getIndex();
+  const q = expand(query, vocab);
   const K1 = 1.4, B = 0.75;
   return docs
     .map((d) => {
       let score = 0;
-      for (const t of q) {
+      for (const [t, much] of q) {
         const f = d.tf.get(t);
         if (!f) continue;
         const idf = Math.log(1 + (n - df.get(t) + 0.5) / (df.get(t) + 0.5));
-        score += idf * ((f * (K1 + 1)) / (f + K1 * (1 - B + (B * d.len) / avgLen)));
+        score += much * idf * ((f * (K1 + 1)) / (f + K1 * (1 - B + (B * d.len) / avgLen)));
       }
       return { text: d.chunk.text, source: d.chunk.source, score };
     })

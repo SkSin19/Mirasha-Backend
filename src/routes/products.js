@@ -4,12 +4,13 @@ import { listProducts, getProduct, listCategories } from "../repositories/produc
 const router = Router();
 
 router.get("/products", async (req, res) => {
-  const { category, q, sort, featured, bestseller, combos, limit } = req.query;
+  const { category, q, sort, featured, bestseller, combos, home, limit } = req.query;
   const products = await listProducts({
     category,
     q,
     sort,
     featured: featured === "true",
+    home: home === "true",
     bestseller: bestseller === "true",
     combos: combos === undefined ? undefined : combos === "true",
     limit: limit ? Math.min(Number(limit) || 0, 100) : undefined,

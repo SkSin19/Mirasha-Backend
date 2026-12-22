@@ -8,7 +8,7 @@ const scrypt = promisify(scryptCb);
 export const SESSION_COOKIE = "mirasha_session";
 const SESSION_DAYS = 7;
 
-function secret() {
+export function secret() {
   const s = process.env.JWT_SECRET;
   if (s && s.length >= 32) return s;
   if (process.env.NODE_ENV === "production") throw new Error("JWT_SECRET must be set (32+ characters) in production");
@@ -81,7 +81,7 @@ export const adminPath = () => process.env.ADMIN_PATH || null;
 // ---------- sessions ----------
 
 export function setSession(res, user) {
-  const token = jwt.sign({ sub: user._id }, secret(), { expiresIn: `${SESSION_DAYS}d` });
+  const token = jwt.sign({ sub: user._id, v: user.sessionVersion ?? 0 }, secret(), { expiresIn: `${SESSION_DAYS}d` });
   res.cookie(SESSION_COOKIE, token, {
     httpOnly: true,
     sameSite: "lax",
@@ -107,9 +107,10 @@ export async function attachUser(req, _res, next) {
   const token = req.cookies?.[SESSION_COOKIE];
   if (token) {
     try {
-      const { sub } = jwt.verify(token, secret());
-      const user = await collection("users").findOne({ _id: sub });
-      if (user && !user.blocked) req.user = user;
+      const { sub, v = 0 } = jwt.verify(token, secret());
+      const user = sub ? await collection("users").findOne({ _id: sub }) : null;
+      // v changes with the password, which signs out every other device
+      if (user && !user.blocked && v === (user.sessionVersion ?? 0)) req.user = user;
     } catch {
       // expired or tampered token - treat as signed out
     }

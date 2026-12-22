@@ -1,20 +1,42 @@
 import { Router } from "express";
 import { collection } from "../store/index.js";
 import { findUpload } from "../uploads.js";
-import { shopifyStoreUrl } from "../shopify.js";
+import { shopPolicies } from "../shopify.js";
 
 const router = Router();
 
 const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0);
 
 // Settings that are safe to expose publicly.
-const PUBLIC_SETTINGS = ["siteName", "domain", "whatsappNumber", "whatsappMessage", "instagramUrl", "shopifyUrl", "supportEmail", "supportPhone", "freeShippingAbove", "shippingFee"];
+const PUBLIC_SETTINGS = ["siteName", "domain", "whatsappNumber", "whatsappMessage", "instagramUrl", "supportEmail", "supportPhone", "freeShippingAbove", "shippingFee", "businessName", "businessAddress", "gstin", "fssai", "grievanceOfficer", "supportHours", "dispatchNote", "deliveryNote", "returnNote"];
 
 router.get("/settings", async (_req, res) => {
   const s = (await collection("settings").findOne({ key: "site" })) ?? {};
   const settings = Object.fromEntries(PUBLIC_SETTINGS.map((k) => [k, s[k]]));
-  settings.shopifyUrl = shopifyStoreUrl(s.shopifyUrl); // never the old placeholder store
+  settings.popup = await publicPopup(s.popup);
   res.json({ settings });
+});
+
+/** The home page popup, ready to show; null when it's off or its coupon can't be used any more. */
+async function publicPopup(p) {
+  if (!p?.active || !p.title) return null;
+  const code = String(p.code ?? "").trim().toUpperCase();
+  if (code) {
+    const coupon = await collection("coupons").findOne({ code });
+    if (!coupon?.active) return null;
+  }
+  const { eyebrow, title, text, image, button, link, delay, repeat } = p;
+  return { eyebrow, title, text, image, button, link, code, delay: Math.min(60, Math.max(0, Number(delay ?? 3))), repeat: repeat || "daily" };
+}
+
+/** Policies written in Shopify (Settings -> Policies). Missing ones use the website's own text. */
+router.get("/policies", async (_req, res) => {
+  res.json({ policies: await shopPolicies() });
+});
+
+router.get("/products/:slug/reviews", async (req, res) => {
+  const reviews = await collection("reviews").find({ slug: req.params.slug, status: "approved" }, { sort: { at: -1 } });
+  res.json({ reviews: reviews.slice(0, 100).map(({ _id, name, rating, title, text, at }) => ({ _id, name, rating, title, text, at })) });
 });
 
 router.get("/offers", async (_req, res) => {

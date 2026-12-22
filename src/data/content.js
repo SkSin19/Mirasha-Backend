@@ -9,11 +9,17 @@ export const settings = {
   whatsappNumber: "919899491916", // international format, digits only
   whatsappMessage: "Hi Mirasha! I'd like to know more about your products.",
   instagramUrl: "https://www.instagram.com/mirasha.wellness/",
-  shopifyUrl: "https://fkrh0f-ny.myshopify.com",
   supportEmail: "diyamonga25@gmail.com",
   supportPhone: "+91 98994 91916",
   freeShippingAbove: 499,
   shippingFee: 49,
+  dispatchNote: "Ships within 24 hours",
+  deliveryNote: "Delivered in 2-5 working days across India",
+  returnNote: "7-day returns on unopened products",
+  popup: {
+    active: true, eyebrow: "Welcome to Mirasha", title: "10% off your first order", text: "Use this code when you check out.", code: "WELCOME10",
+    button: "Shop now", link: "/shop", image: "", delay: 3, repeat: "daily",
+  },
 };
 
 export const offers = [

@@ -6,6 +6,7 @@
 // webhook and we keep a copy of the order (for "My orders", the admin panel and the log).
 // With nothing configured, the site keeps its own checkout.
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { orderNumberFor } from "./orders.js";
 
 const env = (k) => (process.env[k] ?? "").trim();
 
@@ -26,22 +27,6 @@ export function shopifyConfig() {
 }
 
 export const shopifyEnabled = () => shopifyConfig() !== null;
-
-// The store linked from the site's header and footer ("Shopify ↗").
-export const DEFAULT_STORE_URL = "https://fkrh0f-ny.myshopify.com";
-const OLD_PLACEHOLDER = /^https?:\/\/mirasha\.myshopify\.com\/?$/i;
-
-/**
- * Public link to the Shopify store: the admin's setting when it's a real store, otherwise the
- * store from SHOPIFY_STORE_DOMAIN, otherwise the default above.
- */
-export function shopifyStoreUrl(setting) {
-  const value = String(setting ?? "").trim();
-  if (value && !OLD_PLACEHOLDER.test(value)) return value.replace(/\/+$/, "");
-  const raw = env("SHOPIFY_STORE_DOMAIN").replace(/\/+$/, "");
-  if (raw) return /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
-  return DEFAULT_STORE_URL;
-}
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 
@@ -135,20 +120,47 @@ mutation cartCreate($input: CartInput!) {
   }
 }`;
 
+// Shopify's codes for Indian states
+const STATE_CODES = {
+  "andaman and nicobar islands": "AN", "andhra pradesh": "AP", "arunachal pradesh": "AR", assam: "AS", bihar: "BR", chandigarh: "CH", chhattisgarh: "CG",
+  "dadra and nagar haveli": "DN", "daman and diu": "DD", delhi: "DL", goa: "GA", gujarat: "GJ", haryana: "HR", "himachal pradesh": "HP", "jammu and kashmir": "JK",
+  jharkhand: "JH", karnataka: "KA", kerala: "KL", ladakh: "LA", lakshadweep: "LD", "madhya pradesh": "MP", maharashtra: "MH", manipur: "MN", meghalaya: "ML",
+  mizoram: "MZ", nagaland: "NL", odisha: "OR", puducherry: "PY", punjab: "PB", rajasthan: "RJ", sikkim: "SK", "tamil nadu": "TN", telangana: "TS",
+  tripura: "TR", "uttar pradesh": "UP", uttarakhand: "UK", "west bengal": "WB",
+};
+
+const e164 = (phone) => `+91${String(phone).replace(/\D/g, "").slice(-10)}`;
+
+function deliveryAddress(a, user) {
+  const [firstName, ...rest] = String(a.name || user.name).trim().split(/\s+/);
+  const phone = a.phone || user.phone;
+  return {
+    firstName, lastName: rest.join(" "), address1: a.line1, address2: a.line2 || "", city: a.city, zip: a.pincode, countryCode: "IN",
+    ...(STATE_CODES[norm(a.state)] && { provinceCode: STATE_CODES[norm(a.state)] }),
+    ...(phone && { phone: e164(phone) }),
+  };
+}
+
 /** Creates a Shopify cart for these lines and returns its hosted checkout URL. */
-export async function createShopifyCheckout({ lines, user, couponCode }) {
+export async function createShopifyCheckout({ lines, user, couponCode, address }) {
   const input = {
     lines: lines.map((l) => ({ merchandiseId: l.merchandiseId, quantity: l.quantity })),
     buyerIdentity: {
       email: user.email,
       countryCode: "IN",
-      ...(user.phone ? { phone: `+91${String(user.phone).replace(/\D/g, "").slice(-10)}` } : {}),
+      ...(user.phone ? { phone: e164(user.phone) } : {}),
     },
     // Ties the Shopify order back to the account on our site (read again in the webhook).
     attributes: [{ key: "mirasha_user_id", value: String(user._id) }],
     ...(couponCode ? { discountCodes: [String(couponCode).trim().toUpperCase()] } : {}),
   };
-  const { cartCreate } = await gql(CART_CREATE, { input });
+  const withAddress = address && { ...input, delivery: { addresses: [{ selected: true, oneTimeUse: true, address: { deliveryAddress: deliveryAddress(address, user) } }] } };
+  let { cartCreate } = await gql(CART_CREATE, { input: withAddress || input });
+  if (withAddress && (cartCreate.userErrors?.length || !cartCreate.cart)) {
+    // an address Shopify doesn't accept must not stop the sale: it can be typed on the payment page
+    console.error("[shopify] saved address not accepted:", cartCreate.userErrors?.[0]?.message);
+    ({ cartCreate } = await gql(CART_CREATE, { input }));
+  }
   if (cartCreate.userErrors?.length) {
     console.error("[shopify] cartCreate userErrors", cartCreate.userErrors);
     throw fail(400, cartCreate.userErrors[0].message);
@@ -157,6 +169,19 @@ export async function createShopifyCheckout({ lines, user, couponCode }) {
   const bad = cart.discountCodes?.find((d) => !d.applicable);
   if (bad) throw fail(400, `The code ${bad.code} can't be used on this order.`);
   return { checkoutUrl: cart.checkoutUrl, cartId: cart.id, total: cart.cost?.totalAmount };
+}
+
+// ---------- policies ----------
+
+/** { privacy, refund, shipping, terms }: { title, body (HTML) } or null. Empty when Shopify can't be reached. */
+export async function shopPolicies() {
+  if (!shopifyEnabled()) return {};
+  try {
+    const { shop } = await gql(`query policies { shop { privacy: privacyPolicy { title body } refund: refundPolicy { title body } shipping: shippingPolicy { title body } terms: termsOfService { title body } } }`);
+    return shop;
+  } catch {
+    return {};
+  }
 }
 
 // ---------- webhooks ----------
@@ -174,11 +199,27 @@ export function verifyWebhook(rawBody, hmacHeader) {
 
 const money = (v) => Math.round(Number(v ?? 0));
 
+const webLink = (u) => (/^https?:\/\//i.test(u ?? "") ? u : null);
+
+/** One parcel, from a Shopify fulfillment. */
+export const toShipment = (f) => ({
+  id: String(f.id),
+  company: f.tracking_company ?? "",
+  number: f.tracking_number ?? f.tracking_numbers?.[0] ?? "",
+  url: webLink(f.tracking_url ?? f.tracking_urls?.[0]),
+  status: f.shipment_status ?? null, // in_transit, out_for_delivery, delivered, ...
+  at: f.created_at ? new Date(f.created_at).toISOString() : null,
+});
+const shipmentsOf = (o) => (o.fulfillments ?? []).filter((f) => !["cancelled", "error", "failure"].includes(f.status)).map(toShipment);
+
 /** Our order status for a Shopify order payload. */
 export function statusOf(o) {
   if (o.cancelled_at) return o.financial_status === "refunded" ? "refunded" : "cancelled";
   if (o.financial_status === "refunded") return "refunded";
-  if (o.fulfillment_status === "fulfilled") return "shipped";
+  if (o.fulfillment_status === "fulfilled") {
+    const sent = shipmentsOf(o);
+    return sent.length && sent.every((s) => s.status === "delivered") ? "delivered" : "shipped";
+  }
   if (["paid", "partially_refunded"].includes(o.financial_status)) return o.fulfillment_status === "partial" ? "processing" : "paid";
   return "pending_payment"; // pending (e.g. cash on delivery), authorized, ...
 }
@@ -201,7 +242,10 @@ export function toOrder(o, { slugFor } = {}) {
   return {
     source: "shopify",
     shopifyOrderId: String(o.id),
-    orderNumber: o.name || `#${o.order_number}`,
+    orderNumber: o.order_number ? orderNumberFor(o.order_number) : o.name,
+    shopifyNumber: o.name || `#${o.order_number}`, // what Shopify shows on its payment page and in its emails
+    shopifyUpdatedAt: o.updated_at ? new Date(o.updated_at).toISOString() : null,
+    shipments: shipmentsOf(o),
     items,
     subtotal: money(o.current_subtotal_price ?? o.subtotal_price),
     discount: money(o.current_total_discounts ?? o.total_discounts),
