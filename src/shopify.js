@@ -89,6 +89,20 @@ async function shopifyProducts(handles) {
   return new Map(handles.map((h) => [h, cache.get(h).product]));
 }
 
+/** Forget what we know about a product after changing it in Shopify. */
+export const clearShopifyCache = (handle) => cache.delete(handle);
+
+/** Which of these handles the website can actually sell (published to its sales channel). */
+export async function visibleHandles(handles) {
+  const seen = new Set();
+  for (let i = 0; i < handles.length; i += 20) {
+    const part = handles.slice(i, i + 20);
+    const data = await gql(`query { ${part.map((h, j) => `p${j}: product(handle: ${JSON.stringify(h)}) { id }`).join(" ")} }`);
+    part.forEach((h, j) => data[`p${j}`] && seen.add(h));
+  }
+  return seen;
+}
+
 const norm = (s) => String(s ?? "").trim().toLowerCase().replace(/\s+/g, " ");
 
 export async function matchVariants(lines, ourProducts) {

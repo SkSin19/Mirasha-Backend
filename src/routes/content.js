@@ -50,7 +50,7 @@ router.get("/page-content", async (_req, res) => {
 
 // Uploaded images/videos, with Range support so videos can seek and resume.
 router.get("/uploads/:id", async (req, res) => {
-  const file = await findUpload(req.params.id);
+  const file = await findUpload(req.params.id.replace(/\.(jpe?g|png|webp|gif|avif)$/, "")); // Shopify needs a file extension
   if (!file) return res.status(404).json({ error: "Not found" });
   res.set({ "Content-Type": file.contentType, "Accept-Ranges": "bytes", "Cache-Control": "public, max-age=31536000, immutable" });
   const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");

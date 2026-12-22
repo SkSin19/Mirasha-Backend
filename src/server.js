@@ -16,6 +16,7 @@ import chatRoutes from "./routes/chat.js";
 import newsletterRoutes from "./routes/newsletter.js";
 import shopifyRoutes, { shopifyWebhook } from "./routes/shopify.js";
 import { shopifyEnabled } from "./shopify.js";
+import { startSync } from "./shopify-sync.js";
 import { notFound, errorHandler } from "./middleware/error.js";
 
 const app = express();
@@ -50,4 +51,5 @@ app.use(errorHandler);
 await connectDB();
 await seedIfEmpty();
 await ensureAdminAccounts();
+startSync();
 app.listen(PORT, () => console.log(`[api] listening on http://localhost:${PORT} (store: ${storeKind()}, checkout: ${shopifyEnabled() ? "shopify" : "internal"})`));

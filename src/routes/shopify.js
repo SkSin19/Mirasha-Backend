@@ -4,6 +4,7 @@ import { requireUser } from "../auth.js";
 import { audit, diff } from "../audit.js";
 import { getProductsBySlugs } from "../repositories/productRepo.js";
 import { priceCart } from "./orders.js";
+import { schedulePull } from "../shopify-sync.js";
 import { createShopifyCheckout, matchVariants, shopifyEnabled, toOrder, verifyWebhook } from "../shopify.js";
 
 const router = Router();
@@ -41,6 +42,8 @@ export async function shopifyWebhook(req, res) {
   const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.from("");
   if (!verifyWebhook(raw, req.get("X-Shopify-Hmac-Sha256"))) return res.status(401).json({ error: "Invalid signature" });
   const topic = req.get("X-Shopify-Topic") ?? "";
+  // An order or a stock edit changes Shopify's counts: copy them to the website shortly after.
+  if (ORDER_TOPICS.has(topic) || ["inventory_levels/update", "products/update"].includes(topic)) schedulePull();
   // Acknowledge anything we don't use, so Shopify doesn't keep retrying it.
   if (!ORDER_TOPICS.has(topic)) return res.json({ ok: true, ignored: topic });
 

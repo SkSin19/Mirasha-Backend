@@ -5,6 +5,7 @@ import { syncProducts } from "../store/seed.js";
 import { invalidateIndex } from "../ai/retriever.js";
 import { audit, diff, labelOf } from "../audit.js";
 import { ALLOWED_TYPES, saveUpload } from "../uploads.js";
+import { compare, keepCurrentStock, noteEdit, pullProduct, pullStock, pushAll, pushDelete, pushEdit, pushNew, setSyncEnabled, syncEnabled } from "../shopify-sync.js";
 
 // Everything here is behind requireAdmin (session + allow-listed email). Non-admins get 404s.
 const router = Router();
@@ -109,11 +110,59 @@ router.put("/admin/settings", async (req, res) => {
   res.json({ settings });
 });
 
-router.post("/admin/products/sync", async (_req, res) => {
+router.post("/admin/products/sync", async (req, res) => {
+  const linked = await syncEnabled();
+  const before = new Map((await collection("products").find({})).map((p) => [p._id, p]));
   const result = await syncProducts();
   invalidateIndex();
+  if (linked) {
+    // the bundled file knows nothing about sales, so keep real stock; then send the rest to Shopify
+    for (const p of await collection("products").find({})) {
+      const old = before.get(p._id);
+      if (!old) {
+        pushNew(p);
+        continue;
+      }
+      const stock = new Map(old.variants.map((v) => [v.sku, v.stock]));
+      const variants = p.variants.map((v) => (stock.has(v.sku) ? { ...v, stock: stock.get(v.sku) } : v));
+      const edited = await noteEdit(old, { ...p, variants });
+      await collection("products").updateOne({ _id: p._id }, { variants });
+      if (edited) pushEdit(p._id);
+    }
+  }
   await audit(req, { action: "sync", resource: "products", summary: `synced catalogue from products.js (${result.created} created, ${result.updated} updated)` });
   res.json(result);
+});
+
+// ---------- Shopify catalogue sync ----------
+
+router.get("/admin/shopify/compare", async (_req, res) => res.json(await compare()));
+
+router.put("/admin/shopify/sync", async (req, res) => {
+  const enabled = Boolean(req.body?.enabled);
+  await setSyncEnabled(enabled);
+  await audit(req, { action: "update", resource: "settings", target: { id: "shopify_sync", label: "Shopify sync" }, summary: `turned the Shopify sync ${enabled ? "on" : "off"}` });
+  res.json({ enabled });
+});
+
+router.post("/admin/shopify/pull-stock", async (_req, res) => {
+  if (!(await syncEnabled())) throw fail(400, "Turn the sync on first.");
+  res.json(await pullStock());
+});
+
+router.post("/admin/shopify/products/:id/push", async (req, res) => {
+  const p = await collection("products").findOne({ _id: req.params.id });
+  if (!p) throw fail(404, "Not found");
+  const result = await pushAll(p);
+  if (!result.ok) throw fail(502, result.error);
+  await audit(req, { action: "sync", resource: "products", target: { id: p._id, label: p.name }, summary: `sent "${p.name}" to Shopify` });
+  res.json(result);
+});
+
+router.post("/admin/shopify/products/:id/pull", async (req, res) => {
+  const item = await pullProduct(req.params.id, req);
+  invalidateIndex();
+  res.json({ item });
 });
 
 // ---------- AI assistant usage ----------
@@ -175,22 +224,30 @@ for (const [name, { unique, required, normalize = (d) => d }] of Object.entries(
     const item = await collection(name).insertOne(doc);
     if (INDEXED.has(name)) invalidateIndex();
     await audit(req, { action: "create", resource: name, target: { id: item._id, label: labelOf(item) }, changes: diff({}, item) });
-    res.status(201).json({ item });
+    const shopify = name === "products" ? await pushNew(item) : null;
+    res.status(201).json({ item, ...(shopify && { shopify }) });
   });
 
   router.put(`/admin/${name}/:id`, async (req, res) => {
-    const doc = normalize(strip(req.body ?? {}));
+    const { baseStock, ...body } = req.body ?? {}; // stock as it was when the editor opened
+    const doc = normalize(strip(body));
     if (unique && doc[unique]) {
       const clash = await collection(name).findOne({ [unique]: doc[unique] });
       if (clash && clash._id !== req.params.id) throw fail(409, `${unique} "${doc[unique]}" already exists`);
     }
     const before = await collection(name).findOne({ _id: req.params.id });
     if (!before) throw fail(404, "Not found");
+    let edited = false;
+    if (name === "products") {
+      if (doc.variants) doc.variants = keepCurrentStock(doc.variants, before, baseStock);
+      edited = await noteEdit(before, { ...before, ...doc });
+    }
     const item = await collection(name).updateOne({ _id: req.params.id }, doc);
     if (INDEXED.has(name)) invalidateIndex();
     const changes = diff(pick(before, Object.keys(doc)), doc);
     if (changes.length) await audit(req, { action: "update", resource: name, target: { id: item._id, label: labelOf(item) }, changes });
-    res.json({ item });
+    const shopify = edited ? await pushEdit(item._id) : null;
+    res.json({ item, ...(shopify && { shopify }) });
   });
 
   router.delete(`/admin/${name}/:id`, async (req, res) => {
@@ -198,7 +255,8 @@ for (const [name, { unique, required, normalize = (d) => d }] of Object.entries(
     if (!before || !(await collection(name).deleteOne({ _id: req.params.id }))) throw fail(404, "Not found");
     if (INDEXED.has(name)) invalidateIndex();
     await audit(req, { action: "delete", resource: name, target: { id: before._id, label: labelOf(before) }, changes: diff(before, {}) });
-    res.json({ ok: true });
+    const shopify = name === "products" ? await pushDelete(before) : null;
+    res.json({ ok: true, ...(shopify && { shopify }) });
   });
 }
 
