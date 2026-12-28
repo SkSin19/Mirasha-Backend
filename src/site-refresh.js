@@ -3,9 +3,11 @@
 // Signed with ADMIN_PATH, a secret both sides already share.
 import { createHmac } from "node:crypto";
 import { invalidateIndex } from "./ai/retriever.js";
+import { announceSoon } from "./indexnow.js";
 
 export async function refreshSite() {
   invalidateIndex(); // the assistant's search index
+  announceSoon(); // search engines
   const secret = (process.env.ADMIN_PATH ?? "").trim();
   if (!secret) return;
   const site = (process.env.PUBLIC_SITE_URL || "https://www.mirasha.in").trim().replace(/\/+$/, "");

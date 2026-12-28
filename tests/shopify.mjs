@@ -180,7 +180,7 @@ const wl=byCode("WELCOME10"); discounts.delete(wl.id); await notify("discounts/d
 // ==== NEW: every field, combos, collections
 const mf=(p)=>p.mf??{}; await wait(1500);
 const H=all.find(p=>p.keyIngredients?.length&&p.variants[0].stock>20&&!p.isCombo&&p.slug!==G.slug&&p.slug!==C.slug&&p.slug!==A.slug&&p.slug!==B.slug), sh=byHandle(H.slug), CO=all.find(p=>p.isCombo&&p.slug!==G.slug&&![A,B,C].some(x=>x.slug===p.slug)), sco=byHandle(CO.slug);
-ok("boxes created in Shopify with names",defs.size===17&&defs.get("combo_items").type==="list.variant_reference",[...defs.keys()]);
+ok("boxes created in Shopify with names",defs.size===19&&defs.get("combo_items").type==="list.variant_reference",[...defs.keys()]);
 ok("website details filled in once",mf(sh).tagline===H.tagline&&mf(sh).key_ingredients.includes(H.keyIngredients[0].name)&&mf(sh).licence===H.ayushLicense,mf(sh));
 ok("combo contents point at the real Shopify sizes",JSON.parse(mf(sco).combo_items??"[]").length===CO.components.length&&JSON.parse(mf(sco).combo_items).every(id=>[...store.values()].some(p=>p.variants.some(v=>v.id===id))),mf(sco));
 const fieldsCalls=()=>log.filter(l=>/^syncFields/.test(l.name)).length; let fc=fieldsCalls(); await notify("products/update"); ok("details aren't sent again and again",fieldsCalls()===fc);

@@ -69,6 +69,8 @@ export const FIELDS = [
   { key: "manufacturer", field: "manufacturer", name: "Manufacturer", ...multi },
   { key: "country_of_origin", field: "countryOfOrigin", name: "Country of origin", ...single },
   { key: "licence", field: "ayushLicense", name: "Licence number (FSSAI / AYUSH)", ...single },
+  { key: "search_title", field: "seoTitle", name: "Search title", help: "What Google shows as the headline. Leave empty: the website writes it", ...single },
+  { key: "search_description", field: "seoDescription", name: "Search description", help: "The text under it, up to about 155 characters. Leave empty: the website writes it", ...multi },
   { key: "combo_items", field: "components", name: "Combo contents", help: "For combos: pick the products inside. Leave empty for a normal product.", type: "list.variant_reference" },
   { key: "combo_quantities", field: "components", name: "Combo quantities", help: "How many of each, in the same order. Empty means one of each.", type: "list.number_integer" },
 ];

@@ -1,6 +1,6 @@
 // Every button the assistant can show. The model only names a page; the address and the words on
 // the button come from here, so it can never send anyone to a made-up or outside address.
-import { isOrder } from "../orders.js";
+import { isOrder, ordersOf } from "../orders.js";
 import { collection } from "../store/index.js";
 import { getProduct } from "../repositories/productRepo.js";
 import { adminPath } from "../auth.js";
@@ -31,7 +31,7 @@ const ACCOUNT = {
   security: ["Security & privacy", "/account#security"],
   help: ["Help", "/account#help"],
 };
-const ADMIN = { dashboard: "Dashboard", orders: "Orders", products: "Products", categories: "Categories", offers: "Offers", coupons: "Coupons", popup: "Popup", posts: "Journal", reviews: "Product reviews", customers: "Customers", subscribers: "Subscribers", assistant: "AI assistant", settings: "Settings", activity: "Activity log" };
+const ADMIN = { dashboard: "Dashboard", orders: "Orders", products: "Products", categories: "Categories", offers: "Offers", coupons: "Coupons", popup: "Popup", posts: "Journal", reviews: "Product reviews", customers: "Customers", subscribers: "Subscribers", whatsapp: "WhatsApp", assistant: "AI assistant", settings: "Settings", activity: "Activity log" };
 const WITH_ID = ["product", "product_reviews", "category", "article", "order", "track_parcel"];
 
 export const pagesFor = (role) => [...Object.keys(OPEN), ...Object.keys(ACCOUNT), "sign_in", "whatsapp", ...WITH_ID, ...(role === "admin" ? Object.keys(ADMIN).map((k) => `admin_${k}`) : [])];
@@ -40,9 +40,7 @@ const signIn = (next) => ({ label: "Sign in", url: `/login?next=${encodeURICompo
 
 /** One of this customer's own orders, by our number, the payment number, or just its digits. */
 export async function ownOrder(user, number) {
-  if (!user) return null;
-  const mine = await collection("orders").find({ userId: user._id });
-  return mine.find((o) => isOrder(o, number)) ?? null;
+  return (await ordersOf(user)).find((o) => isOrder(o, number)) ?? null;
 }
 
 /** { label, url } for a page this person may open, or null. */
@@ -57,7 +55,7 @@ export async function button({ page, id }, { user, role }) {
   }
   if (page === "category") {
     const c = await collection("categories").findOne({ slug: String(id ?? "") });
-    return c && { label: `Shop ${c.name}`, url: `/shop?category=${encodeURIComponent(c.slug)}` };
+    return c && { label: `Shop ${c.name}`, url: `/shop/${encodeURIComponent(c.slug)}` };
   }
   if (page === "article") {
     const a = await collection("posts").findOne({ slug: String(id ?? ""), published: true });

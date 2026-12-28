@@ -178,12 +178,13 @@ router.post("/auth/delete", authLimiter, requireUser, async (req, res) => {
   const posted = await collection("reviews").find({ userId: req.user._id });
   for (const r of posted) await deleteReview(r._id);
   if (posted.length) void refreshSite();
+  if (req.user.phoneVerified) await collection("whatsapp_chats").deleteOne({ phone: `91${req.user.phone}` });
   await collection("users").deleteOne({ _id: req.user._id });
   clearSession(res);
   res.json({ ok: true });
 });
 
-/** Saves one more delivery address, from the navbar, the checkout or the profile. */
+/** Saves one more delivery address, from the checkout or the profile. */
 router.post("/auth/addresses", requireUser, async (req, res) => {
   const { user, id } = await saveAddress(req.user._id, req.body?.address ?? {});
   res.status(201).json({ ...sessionPayload(user), addressId: id });

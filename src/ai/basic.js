@@ -3,7 +3,7 @@
 import { collection } from "../store/index.js";
 import { shopStats } from "../stats.js";
 import { retrieve } from "./retriever.js";
-import { isOrder } from "../orders.js";
+import { isOrder, ordersOf } from "../orders.js";
 import { buttons, ownOrder } from "./pages.js";
 import { day, orderFacts } from "./tools.js";
 
@@ -15,7 +15,7 @@ const PAGES = [
   [/\breturns?\b|\brefunds?\b/, "policy_returns"], [/\b(shipping|delivery)\b/, "policy_shipping"], [/\bwhats ?app\b/, "whatsapp"], [/\bcontact\b/, "contact"], [/\bshop\b|\ball products\b/, "shop"], [/\bhome ?page\b/, "home"],
 ];
 
-function orderText(f) {
+export function orderText(f) {
   const lines = [`Order **${f.order_number}**, placed on ${f.placed_on}: **${f.status}**.`, ...f.items.map((i) => `- ${i.name}${i.size ? ` (${i.size})` : ""} x ${i.quantity}`), `Total: ${rupees(f.total)}`];
   for (const p of f.parcels) if (p.tracking_number || p.state) lines.push(`Parcel: ${[p.state, p.courier, p.tracking_number && `tracking number ${p.tracking_number}`].filter(Boolean).join(", ")}`);
   for (const r of f.requests) lines.push(`Your ${r.type} request from ${r.sent_on}: ${r.state}.${r.reply ? ` Reply: ${r.reply}` : ""}`);
@@ -44,7 +44,7 @@ export async function basicAnswer(question, ctx) {
       if (!o) return answer("I can't find an order with this number on your account. Please check the number, or look through your orders.", [{ page: "orders" }, { page: "whatsapp" }]);
       return answer(orderText(await orderFacts(o)), [{ page: "order", id: o.orderNumber }, ...(o.shipments?.length ? [{ page: "track_parcel", id: o.orderNumber }] : [])]);
     }
-    const mine = await collection("orders").find({ userId: ctx.user._id }, { sort: { createdAt: -1 } });
+    const mine = await ordersOf(ctx.user);
     if (!mine.length) return answer("You don't have any orders on this account yet.", [{ page: "shop" }, { page: "offers" }]);
     const [last, ...rest] = mine;
     const more = rest.slice(0, 4).map((o) => `- ${o.orderNumber}, ${day(o.createdAt)}, ${rupees(o.total)}`).join("\n");

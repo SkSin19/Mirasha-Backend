@@ -17,6 +17,7 @@ import chatRoutes from "./routes/chat.js";
 import newsletterRoutes from "./routes/newsletter.js";
 import shopifyRoutes, { shopifyWebhook } from "./routes/shopify.js";
 import { shopifyEnabled } from "./shopify.js";
+import { verifyWebhook, whatsappEnabled, whatsappWebhook } from "./whatsapp.js";
 import { renumberOrders } from "./orders.js";
 import { startSync } from "./shopify-sync.js";
 import { notFound, errorHandler } from "./middleware/error.js";
@@ -32,6 +33,9 @@ app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
 app.use(cors({ origin: (process.env.CLIENT_ORIGIN || "http://localhost:3000").split(","), credentials: true }));
 // Shopify signs the exact request bytes, so this one route reads the raw body (before express.json).
 app.post("/api/shopify/webhooks", express.raw({ type: "*/*", limit: "2mb" }), (req, res, next) => shopifyWebhook(req, res).catch(next));
+// the same for WhatsApp
+app.get("/api/whatsapp/webhook", verifyWebhook);
+app.post("/api/whatsapp/webhook", express.raw({ type: "*/*", limit: "3mb" }), (req, res, next) => whatsappWebhook(req, res).catch((err) => (res.headersSent ? console.error("[whatsapp]", err.message) : next(err))));
 app.use(express.json({ limit: "200kb" }));
 app.use(cookieParser());
 app.use(morgan("dev"));
@@ -58,7 +62,7 @@ await adoptCategoryText();
 await ensureAdminAccounts();
 await renumberOrders();
 startSync();
-const server = app.listen(PORT, () => console.log(`[api] listening on http://localhost:${PORT} (store: ${storeKind()}, checkout: ${shopifyEnabled() ? "shopify" : "internal"})`));
+const server = app.listen(PORT, () => console.log(`[api] listening on http://localhost:${PORT} (store: ${storeKind()}, checkout: ${shopifyEnabled() ? "shopify" : "internal"}, whatsapp: ${whatsappEnabled() ? "on" : "off"})`));
 // Hosts and the website reuse open connections. Node's default closes them after 5 idle seconds,
 // and a request sent at that very moment fails.
 server.keepAliveTimeout = 65_000;

@@ -9,7 +9,7 @@ const router = Router();
 const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0);
 
 // Settings that are safe to expose publicly.
-const PUBLIC_SETTINGS = ["siteName", "domain", "whatsappNumber", "whatsappMessage", "instagramUrl", "supportEmail", "supportPhone", "freeShippingAbove", "shippingFee", "businessName", "businessAddress", "gstin", "fssai", "grievanceOfficer", "supportHours", "dispatchNote", "deliveryNote", "returnNote", "returnWindow", "damageWindow", "refundTime"];
+const PUBLIC_SETTINGS = ["siteName", "domain", "whatsappNumber", "whatsappMessage", "instagramUrl", "supportEmail", "supportPhone", "freeShippingAbove", "shippingFee", "businessName", "businessAddress", "gstin", "fssai", "grievanceOfficer", "supportHours", "dispatchNote", "deliveryNote", "returnNote", "returnWindow", "damageWindow", "refundTime", "googleVerification", "bingVerification"];
 
 router.get("/settings", async (_req, res) => {
   const s = (await collection("settings").findOne({ key: "site" })) ?? {};

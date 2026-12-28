@@ -10,6 +10,7 @@ import { compareCoupons, couponDeleted, couponSaved, pushCoupon } from "../shopi
 import { REVENUE_STATUSES, shopStats } from "../stats.js";
 import { deleteReview, setReviewStatus } from "../reviews.js";
 import { compare, keepCurrent, noteEdit, pullChanges, pullProduct, pushAll, pushDelete, pushEdit, pushNew, schedulePull, setSyncEnabled, syncEnabled } from "../shopify-sync.js";
+import { listChats, openChat, replyAs, setHuman } from "../whatsapp.js";
 
 // Everything here is behind requireAdmin (session + allow-listed email). Non-admins get 404s.
 const router = Router();
@@ -26,7 +27,7 @@ const ORDER_STATUSES = ["pending_payment", "paid", "processing", "shipped", "del
 // Any saved change shows on the website right away, instead of when its page cache runs out.
 // This has to stay above the routes: it only sees requests for routes that come after it.
 router.use("/admin", (req, res, next) => {
-  if (req.method !== "GET" && !/^\/(orders|users|subscribers)\b/.test(req.path)) res.on("finish", () => res.statusCode < 400 && refreshSite());
+  if (req.method !== "GET" && !/^\/(orders|users|subscribers|whatsapp)\b/.test(req.path)) res.on("finish", () => res.statusCode < 400 && refreshSite());
   next();
 });
 
@@ -211,6 +212,27 @@ router.get("/admin/chat-logs", async (_req, res) => {
     last30Days: { conversations: recent.length, estimatedUsd: Number(usd.toFixed(4)), estimatedInr: Math.round(usd * USD_TO_INR) },
     logs: logs.slice(0, 200).map((l) => ({ ...l, estimatedInr: Number((cost(l.usage) * USD_TO_INR).toFixed(3)) })),
   });
+});
+
+// ---------- WhatsApp chats ----------
+
+router.get("/admin/whatsapp", async (_req, res) => {
+  res.json(await listChats());
+});
+
+router.get("/admin/whatsapp/:phone", async (req, res) => {
+  res.json({ chat: await openChat(req.params.phone) });
+});
+
+router.post("/admin/whatsapp/:phone/reply", async (req, res) => {
+  const chat = await replyAs(req.user, req.params.phone, req.body?.text);
+  await audit(req, { action: "reply", resource: "whatsapp", target: { id: chat.phone, label: chat.name || `+${chat.phone}` }, summary: `answered ${chat.name || `+${chat.phone}`} on WhatsApp` });
+  res.json({ chat });
+});
+
+router.patch("/admin/whatsapp/:phone", async (req, res) => {
+  if (typeof req.body?.human !== "boolean") throw fail(400, "Expected { human: true or false }");
+  res.json({ chat: await setHuman(req.params.phone, req.body.human) });
 });
 
 // ---------- newsletter subscribers (sign-ups from the home page) ----------

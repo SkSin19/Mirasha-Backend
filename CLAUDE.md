@@ -12,7 +12,7 @@ Node 22, Express 5, plain JavaScript modules, no build step. `npm run dev` resta
 - `npm run seed` overwrites products with the ones in `src/data/products.js`. Only for local data.
 
 ## Checks
-- `npm test` (about a minute): two suites with a stand-in Shopify and a stand-in AI, on a copy of `src/` with its own data. It never touches `.env`, `.data` or the internet, except for downloading Shopify's API description the first time. Both must end with every check passed. Add a check for each bug you fix, in `tests/shopify.mjs` or `tests/site.mjs`.
+- `npm test` (about a minute): three suites with a stand-in Shopify, AI and WhatsApp, on a copy of `src/` with its own data. It never touches `.env`, `.data` or the internet, except for downloading Shopify's API description the first time. All must end with every check passed. Add a check for each bug you fix, in `tests/shopify.mjs`, `tests/site.mjs` or `tests/whatsapp.mjs`.
 
 ## How the code works
 - Data goes through `collection(name)` in `src/store/index.js`. It works the same with MongoDB and with JSON files, so use only what it offers: filters are plain equality (`{ slug: "x" }`, no `$gt` or `$in`), and `updateOne(filter, fields)` merges fields. Do anything else in JavaScript.
@@ -22,5 +22,6 @@ Node 22, Express 5, plain JavaScript modules, no build step. `npm run dev` resta
 - Every admin change is written to the log with `audit(...)`. Changes that customers see must reach the website: admin routes do it automatically, anything else calls `refreshSite()`.
 - A new public setting must be added to `PUBLIC_SETTINGS` in `src/routes/content.js`, otherwise the website never receives it.
 - Order IDs come from Shopify and are copied as they are (`src/orders.js`). Never number a Shopify order yourself.
-- The assistant (`src/routes/chat.js`, `src/ai/`) only reads. Who may see what is decided from the session in `src/ai/tools.js`, never by the model. When a page or rule of the site changes, update `src/ai/site-guide.js` and `src/ai/pages.js`.
+- The assistant (`src/ai/`, on the website through `src/routes/chat.js`, on WhatsApp through `src/whatsapp.js`) only reads. Who may see what is decided from the session in `src/ai/tools.js`, never by the model. When a page or rule of the site changes, update `src/ai/site-guide.js` and `src/ai/pages.js`.
+- WhatsApp: a customer is known only by the number that sent the message. One answer is one message, and WhatsApp refuses labels that are too long (`build()` in `src/whatsapp.js`).
 - `src/ai/semantic.js` must stay identical to `../mirasha/lib/semantic.js`.

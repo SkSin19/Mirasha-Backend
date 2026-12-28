@@ -3,7 +3,7 @@
 // exist for admins only. Nothing here changes anything.
 import { collection } from "../store/index.js";
 import { getProduct, listCategories, listProducts } from "../repositories/productRepo.js";
-import { publicOrder } from "../orders.js";
+import { ordersOf, publicOrder } from "../orders.js";
 import { boughtBy, isPublic, publicReviews } from "../reviews.js";
 import { shopStats } from "../stats.js";
 import { retrieve } from "./retriever.js";
@@ -16,6 +16,9 @@ export const day = (iso) => (iso ? new Date(iso).toLocaleDateString("en-IN", { d
 const cut = (v, n) => String(v ?? "").slice(0, n);
 
 const cardOf = (p) => ({ slug: p.slug, name: p.name, tagline: p.tagline, category: p.category, combo: Boolean(p.isCombo), sizes: p.variants.map((v) => ({ size: v.label, price: v.price, mrp: v.mrp, in_stock: v.stock > 0 })), rating: p.reviewCount ? `${p.rating} from ${p.reviewCount} reviews` : "no reviews yet" });
+
+/** For someone known only by their WhatsApp number: the order may be a gift from another person, so leave out where it goes. */
+const forWhom = (user, o, facts) => (user.provenPhone && o.userId !== user._id ? { ...facts, delivering_to: null } : facts);
 
 /** A customer's own order, without anything they don't need repeated in a chat. */
 export async function orderFacts(o) {
@@ -74,12 +77,12 @@ const TOOLS = [
     return { offers: offers.map((o) => ({ title: o.title, text: o.detail, code: o.code })), coupons: coupons.filter((c) => !c.hidden).map((c) => ({ code: c.code, description: c.description, minimum_order: c.minOrder || null, minimum_items: c.minItems || null, first_order_only: Boolean(c.firstOrderOnly) })) };
   }),
   tool("my_orders", "The signed-in person's own orders, newest first, with status, items, totals, parcels and requests.", {}, [], async (_i, { user }) => {
-    const mine = await collection("orders").find({ userId: user._id }, { sort: { createdAt: -1 } });
-    return { total_orders: mine.length, orders: await Promise.all(mine.slice(0, 8).map(orderFacts)) };
+    const mine = await ordersOf(user);
+    return { total_orders: mine.length, orders: await Promise.all(mine.slice(0, 8).map(async (o) => forWhom(user, o, await orderFacts(o)))) };
   }, SIGNED_IN),
   tool("my_order", "One of the signed-in person's own orders by its number, for example #MW001012.", { order_number: str }, ["order_number"], async (i, { user }) => {
     const o = await ownOrder(user, i.order_number);
-    return o ? orderFacts(o) : { error: "There is no order with this number on their account." };
+    return o ? forWhom(user, o, await orderFacts(o)) : { error: "There is no order with this number on their account." };
   }, SIGNED_IN),
   tool("my_account", "What is on the signed-in person's account: saved addresses (city only), saved products, their reviews and products they can still review.", {}, [], async (_i, { user }) => {
     const [reviews, bought, products] = await Promise.all([collection("reviews").find({ userId: user._id }), boughtBy(user._id), collection("products").find({})]);

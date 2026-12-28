@@ -60,6 +60,16 @@ export function isOrder(o, typed) {
   });
 }
 
+/**
+ * This person's orders, newest first: the ones on their account and, on WhatsApp, also the ones placed
+ * with their number. WhatsApp vouches for that number (`provenPhone`); it is never taken from what someone types.
+ */
+export async function ordersOf(user) {
+  if (!user) return [];
+  if (!user.provenPhone) return collection("orders").find({ userId: user._id }, { sort: { createdAt: -1 } });
+  return (await collection("orders").find({}, { sort: { createdAt: -1 } })).filter((o) => o.userId === user._id || cleanPhone(o.customer?.phone) === user.provenPhone);
+}
+
 const canCancel = (o) => ["pending_payment", "paid", "processing"].includes(o.status) && o.fulfillmentStatus !== "partial";
 const canReturn = (o) => o.status === "delivered" || o.status === "shipped";
 
