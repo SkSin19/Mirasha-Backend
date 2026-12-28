@@ -2,12 +2,15 @@ import { Router } from "express";
 import rateLimit from "express-rate-limit";
 import { collection } from "../store/index.js";
 import { audit } from "../audit.js";
-import { adminPath, clearSession, hashPassword, isAdminEmail, publicUser, requireUser, setSession, verifyPassword } from "../auth.js";
+import { adminPath, clearSession, endSession, hashPassword, isAdminEmail, knownDevice, publicUser, requireUser, setSession, verifyPassword } from "../auth.js";
 import { checkOtp, cleanPhone, otpEnabled, phoneTicket, readTicket, sendOtp } from "../otp.js";
 import { cleanAddresses, saveAddress } from "../addresses.js";
-import { deleteReview } from "../reviews.js";
+import { deleteReview, dropPendingPhotos } from "../reviews.js";
 import { refreshSite } from "../site-refresh.js";
+import { email as cleanEmail, newPassword, personName, text } from "../validate.js";
+import { perVisitor } from "../limits.js";
 import { claimOrders, detailsForPhone } from "../orders.js";
+import { queue } from "../turn.js";
 
 const router = Router();
 
@@ -17,9 +20,19 @@ const authLimiter = limiter(10);
 const sendLimiter = limiter(8);
 const verifyLimiter = limiter(20);
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// The same per account, for an attacker with many addresses: 20 wrong passwords in 15 minutes. Browsers the
+// owner has used before are counted on their own, so nobody can lock them out.
+const loginId = (req) => {
+  const id = text(req.body?.email, 254).toLowerCase(); // cut first: a pattern takes minutes on a very long text
+  return cleanPhone(id) || (EMAIL_RE.test(id) ? id : "");
+};
+const wrongPasswords = (options) => rateLimit({ windowMs: 15 * 60 * 1000, standardHeaders: true, legacyHeaders: false, skipSuccessfulRequests: true, message: { error: "Too many attempts - try again in a few minutes." }, ...options });
+const accountLimiter = wrongPasswords({ limit: 20, skip: (req) => !loginId(req), keyGenerator: (req) => `${knownDevice(req, loginId(req)) ? "known" : "new"}:${loginId(req)}` });
+// someone who found an open session must not be able to guess the password behind it
+const passwordLimiter = wrongPasswords({ limit: 8, skip: (req) => req.method === "PUT" && !req.body?.newPassword, keyGenerator: (req) => `password:${req.user._id}` });
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/; // for signing in; a new address is checked more closely
 const fail = (status, message, code) => Object.assign(new Error(message), { status, code });
-const text = (v, max = 120) => String(v ?? "").trim().slice(0, max);
 
 function sessionPayload(user) {
   const admin = isAdminEmail(user.email);
@@ -82,8 +95,7 @@ router.post("/auth/otp/verify", verifyLimiter, async (req, res) => {
 
 router.post("/auth/reset", authLimiter, async (req, res) => {
   const ticket = readTicket(req.body?.ticket, "reset");
-  const password = String(req.body?.password ?? "");
-  if (password.length < 8) throw fail(400, "Password must be at least 8 characters");
+  const password = newPassword(req.body?.password);
   const users = collection("users");
   const before = await users.findOne({ _id: ticket.user });
   // the version changes with the password, so a ticket works only once
@@ -95,10 +107,11 @@ router.post("/auth/reset", authLimiter, async (req, res) => {
 
 // ---------- email and password ----------
 
+const newAccount = queue();
+
 router.post("/auth/register", authLimiter, async (req, res) => {
-  const name = text(req.body?.name, 80);
-  const email = String(req.body?.email ?? "").trim().toLowerCase();
-  const password = String(req.body?.password ?? "");
+  const name = personName(req.body?.name);
+  const email = cleanEmail(req.body?.email);
   let phone = cleanPhone(req.body?.phone);
   let phoneVerified = false;
   if (otpEnabled()) {
@@ -108,25 +121,33 @@ router.post("/auth/register", authLimiter, async (req, res) => {
   }
   if (name.length < 2) return res.status(400).json({ error: "Please enter your name" });
   if (!phone) return res.status(400).json({ error: "Please enter a valid 10-digit mobile number" });
-  if (!EMAIL_RE.test(email)) return res.status(400).json({ error: "Please enter a valid email" });
-  if (password.length < 8) return res.status(400).json({ error: "Password must be at least 8 characters" });
+  if (!email) return res.status(400).json({ error: "Please enter a valid email" });
+  const password = newPassword(req.body?.password, { email });
 
   const users = collection("users");
   // code lets the form switch to "Sign in" with the details already filled in
-  if (await users.findOne({ email })) return res.status(409).json({ error: "You already have an account with this email - sign in instead.", code: "email_exists" });
+  // Whoever has an admin email is an admin, and nobody has checked that this address is theirs. Admin accounts are
+  // made on the server (ADMIN_ACCOUNTS); the answer is the same as for a taken address.
+  const taken = () => fail(409, "You already have an account with this email - sign in instead.", "email_exists");
+  if (isAdminEmail(email) || (await users.findOne({ email }))) throw taken();
   const address = phoneVerified ? (await detailsForPhone(phone))?.address : null;
   let addresses = [];
   try {
     if (address) addresses = cleanAddresses([{ ...address, name, phone }]);
   } catch {} // an incomplete old address is simply not taken over
-  const user = await users.insertOne({ name, email, phone, phoneVerified, passwordHash: await hashPassword(password), blocked: false, addresses, wishlist: [] });
+  const passwordHash = await hashPassword(password);
+  const user = await newAccount(async () => {
+    if (await users.findOne({ email })) throw taken();
+    if (phoneVerified && (await ownerOf(phone))) throw fail(409, "You already have an account with this mobile number - sign in instead.", "account_exists");
+    return users.insertOne({ name, email, phone, phoneVerified, passwordHash, blocked: false, addresses, wishlist: [] });
+  });
   await claimOrders(user);
   setSession(res, user);
   res.status(201).json(sessionPayload(user));
 });
 
-router.post("/auth/login", authLimiter, async (req, res) => {
-  const id = String(req.body?.email ?? "").trim().toLowerCase();
+router.post("/auth/login", authLimiter, accountLimiter, async (req, res) => {
+  const id = text(req.body?.email, 254).toLowerCase();
   const password = String(req.body?.password ?? "");
   const phone = cleanPhone(id);
   if (!phone && !EMAIL_RE.test(id)) return res.status(400).json({ error: "Please enter your email or 10-digit mobile number" });
@@ -142,7 +163,8 @@ router.post("/auth/login", authLimiter, async (req, res) => {
   res.json(sessionPayload(user));
 });
 
-router.post("/auth/logout", (_req, res) => {
+router.post("/auth/logout", async (req, res) => {
+  await endSession(req);
   clearSession(res);
   res.json({ ok: true });
 });
@@ -163,14 +185,14 @@ async function setSubscribed(user, on) {
 }
 
 /** Signs out every other browser and phone. */
-router.post("/auth/signout-others", requireUser, async (req, res) => {
+router.post("/auth/signout-others", requireUser, perVisitor(10, 15), async (req, res) => {
   const user = await collection("users").updateOne({ _id: req.user._id }, { sessionVersion: (req.user.sessionVersion ?? 0) + 1 });
   setSession(res, user);
   res.json(sessionPayload(user));
 });
 
 /** Deletes the account and the reviews and photos it posted. Orders stay in the shop's books, as tax law requires. */
-router.post("/auth/delete", authLimiter, requireUser, async (req, res) => {
+router.post("/auth/delete", authLimiter, requireUser, passwordLimiter, async (req, res) => {
   if (isAdminEmail(req.user.email)) throw fail(403, "Admin accounts can't be deleted here.");
   if (!(await verifyPassword(String(req.body?.password ?? ""), req.user.passwordHash))) throw fail(400, "Incorrect password. Please try again.");
   const listed = await collection("subscribers").findOne({ email: req.user.email });
@@ -178,6 +200,7 @@ router.post("/auth/delete", authLimiter, requireUser, async (req, res) => {
   const posted = await collection("reviews").find({ userId: req.user._id });
   for (const r of posted) await deleteReview(r._id);
   if (posted.length) void refreshSite();
+  await dropPendingPhotos(req.user._id);
   if (req.user.phoneVerified) await collection("whatsapp_chats").deleteOne({ phone: `91${req.user.phone}` });
   await collection("users").deleteOne({ _id: req.user._id });
   clearSession(res);
@@ -185,14 +208,14 @@ router.post("/auth/delete", authLimiter, requireUser, async (req, res) => {
 });
 
 /** Saves one more delivery address, from the checkout or the profile. */
-router.post("/auth/addresses", requireUser, async (req, res) => {
+router.post("/auth/addresses", requireUser, perVisitor(30, 15), async (req, res) => {
   const { user, id } = await saveAddress(req.user._id, req.body?.address ?? {});
   res.status(201).json({ ...sessionPayload(user), addressId: id });
 });
 
-router.put("/auth/me", requireUser, async (req, res) => {
+router.put("/auth/me", requireUser, perVisitor(150, 15), passwordLimiter, async (req, res) => {
   const set = {};
-  if (typeof req.body?.name === "string" && req.body.name.trim().length >= 2) set.name = text(req.body.name, 80);
+  if (typeof req.body?.name === "string" && personName(req.body.name).length >= 2) set.name = personName(req.body.name);
   if (typeof req.body?.phone === "string") {
     const phone = cleanPhone(req.body.phone);
     if (!phone) throw fail(400, "Please enter a valid 10-digit mobile number");
@@ -218,13 +241,12 @@ router.put("/auth/me", requireUser, async (req, res) => {
     await setSubscribed(req.user, set.offers.email);
   }
   if (Array.isArray(req.body?.addresses)) set.addresses = cleanAddresses(req.body.addresses);
-  if (Array.isArray(req.body?.wishlist)) set.wishlist = [...new Set(req.body.wishlist.map((s) => text(s, 120)))].slice(0, 100);
+  if (Array.isArray(req.body?.wishlist)) set.wishlist = [...new Set(req.body.wishlist.map((s) => text(s, 200)).filter(Boolean))].slice(0, 100);
   if (req.body?.newPassword) {
     if (!(await verifyPassword(String(req.body.currentPassword ?? ""), req.user.passwordHash))) {
       return res.status(400).json({ error: "Current password is incorrect" });
     }
-    if (String(req.body.newPassword).length < 8) return res.status(400).json({ error: "New password must be at least 8 characters" });
-    set.passwordHash = await hashPassword(String(req.body.newPassword));
+    set.passwordHash = await hashPassword(newPassword(req.body.newPassword, { email: req.user.email }));
     set.sessionVersion = (req.user.sessionVersion ?? 0) + 1; // signs out every other device
   }
   const user = await collection("users").updateOne({ _id: req.user._id }, set);

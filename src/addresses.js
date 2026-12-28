@@ -2,17 +2,17 @@
 import { randomUUID } from "node:crypto";
 import { collection } from "./store/index.js";
 import { cleanPhone } from "./otp.js";
+import { personName, text } from "./validate.js";
 
 const MAX = 10;
 const fail = (status, message) => Object.assign(new Error(message), { status });
-const text = (v, max) => String(v ?? "").trim().slice(0, max);
 
 /** Up to 10 clean addresses, exactly one of them the default. */
 export function cleanAddresses(list) {
   const out = list.slice(0, MAX).map((a) => ({
     id: text(a?.id, 40) || randomUUID(),
     label: text(a?.label, 30),
-    name: text(a?.name, 80),
+    name: personName(a?.name),
     phone: cleanPhone(a?.phone),
     line1: text(a?.line1, 200),
     line2: text(a?.line2, 200),

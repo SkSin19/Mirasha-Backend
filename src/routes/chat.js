@@ -1,5 +1,5 @@
 import { Router } from "express";
-import rateLimit from "express-rate-limit";
+import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { isAdminEmail } from "../auth.js";
 import { answer } from "../ai/mira.js";
 
@@ -11,7 +11,20 @@ const MAX_INPUT_CHARS = 1000;
 
 const chatLimiter = rateLimit({ windowMs: 60 * 1000, limit: 12, standardHeaders: true, legacyHeaders: false, message: { error: "You're sending messages quickly - please wait a moment." } });
 
-router.post("/chat", chatLimiter, async (req, res) => {
+// one person's AI answers per day; the simple answers go on after that (several people can share an address)
+const dailyLimiter = rateLimit({
+  windowMs: 24 * 60 * 60 * 1000,
+  limit: 200,
+  standardHeaders: false,
+  legacyHeaders: false,
+  keyGenerator: (req) => (req.user ? `user:${req.user._id}` : ipKeyGenerator(req.ip ?? "")),
+  handler: (req, _res, next) => {
+    req.simpleAnswers = true;
+    next();
+  },
+});
+
+router.post("/chat", chatLimiter, dailyLimiter, async (req, res) => {
   const incoming = Array.isArray(req.body?.messages) ? req.body.messages : [];
   const history = incoming
     .filter((m) => (m?.role === "user" || m?.role === "assistant") && typeof m.content === "string" && m.content.trim())
@@ -39,6 +52,7 @@ router.post("/chat", chatLimiter, async (req, res) => {
       history,
       user: req.user,
       role,
+      simple: Boolean(req.simpleAnswers),
       signal: gone.signal,
       onText: (text) => {
         wrote = true;

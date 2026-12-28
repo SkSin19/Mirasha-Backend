@@ -1,3 +1,4 @@
+import { pipeline } from "node:stream";
 import { Router } from "express";
 import { collection } from "../store/index.js";
 import { findUpload } from "../uploads.js";
@@ -85,9 +86,8 @@ router.get("/uploads/:id", async (req, res) => {
     res.status(206).set("Content-Range", `bytes ${start}-${end}/${file.size}`);
   }
   res.set("Content-Length", String(end - start + 1));
-  const stream = file.open(start, end);
-  stream.on("error", () => res.destroy());
-  stream.pipe(res);
+  // closes the file as well when the visitor leaves before the end
+  pipeline(file.open(start, end), res, () => {});
 });
 
 export default router;

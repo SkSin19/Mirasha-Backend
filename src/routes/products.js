@@ -4,16 +4,17 @@ import { listProducts, getProduct, listCategories } from "../repositories/produc
 const router = Router();
 
 router.get("/products", async (req, res) => {
-  const { category, q, sort, featured, bestseller, combos, home, limit } = req.query;
+  // ?q=a&q=b arrives as a list: only the plain form counts
+  const { category, q, sort, featured, bestseller, combos, home, limit } = Object.fromEntries(Object.entries(req.query).filter(([, v]) => typeof v === "string"));
   const products = await listProducts({
     category,
-    q,
+    q: q?.slice(0, 200),
     sort,
     featured: featured === "true",
     home: home === "true",
     bestseller: bestseller === "true",
     combos: combos === undefined ? undefined : combos === "true",
-    limit: limit ? Math.min(Number(limit) || 0, 100) : undefined,
+    limit: Number(limit) > 0 ? Math.min(Number(limit), 100) : undefined,
   });
   res.json({ count: products.length, products });
 });

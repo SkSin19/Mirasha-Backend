@@ -7,6 +7,7 @@ import { collection } from "./store/index.js";
 import { answer } from "./ai/mira.js";
 import { cleanPhone } from "./otp.js";
 import * as say from "./whatsapp-menu.js";
+import { clean, personName } from "./validate.js";
 
 const env = (k) => (process.env[k] ?? "").trim();
 const NEEDED = ["WHATSAPP_TOKEN", "WHATSAPP_PHONE_ID", "WHATSAPP_APP_SECRET", "WHATSAPP_VERIFY_TOKEN"];
@@ -146,7 +147,7 @@ function historyOf(messages) {
 async function handle(m, name, greeting) {
   const phone = m.from;
   const pressed = m.interactive?.list_reply ?? m.interactive?.button_reply;
-  const text = (pressed?.title ?? m.text?.body ?? m.button?.text ?? "").trim().slice(0, 2000);
+  const text = clean(pressed?.title ?? m.text?.body ?? m.button?.text ?? "").trim().slice(0, 2000);
   if (["reaction", "system", "ephemeral", "unsupported"].includes(m.type)) return;
   const before = await chats().findOne({ phone });
   if (before?.messages?.some((x) => x.id === m.id)) return; // WhatsApp sends a message again when it isn't sure we got it
@@ -219,7 +220,7 @@ export async function whatsappWebhook(req, res) {
     if (field === "messages") {
       for (const m of value.messages ?? []) {
         if (!/^\d{6,20}$/.test(m?.from ?? "") || typeof m.id !== "string") continue;
-        const name = String(value.contacts?.find((c) => c.wa_id === m.from)?.profile?.name ?? "").slice(0, 80);
+        const name = personName(value.contacts?.find((c) => c.wa_id === m.from)?.profile?.name);
         void inTurn(m.from, () => handle(m, name, greeting));
       }
       for (const s of value.statuses ?? []) if (s?.status === "failed") console.error("[whatsapp] not delivered:", s.errors?.[0]?.title ?? "unknown reason");

@@ -17,6 +17,23 @@ const bucket = () => new mongoose.mongo.GridFSBucket(mongoose.connection.db, { b
 
 export const ALLOWED_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif", "video/mp4", "video/webm", "video/quicktime"]);
 
+const at = (b, from, text) => b.toString("latin1", from, from + text.length) === text;
+/** Is this really such a file? Checked by its first bytes, because the type is only what the sender claims. */
+export function looksLike(b, type) {
+  if (b.length < 12) return false;
+  switch (type) {
+    case "image/jpeg": return b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+    case "image/png": return at(b, 0, "\x89PNG\r\n\x1a\n");
+    case "image/webp": return at(b, 0, "RIFF") && at(b, 8, "WEBP");
+    case "image/gif": return at(b, 0, "GIF87a") || at(b, 0, "GIF89a");
+    case "image/avif": return at(b, 4, "ftyp") && /avi[fs]|mif1|msf1/.test(b.toString("latin1", 8, 40));
+    case "video/webm": return b.readUInt32BE(0) === 0x1a45dfa3;
+    case "video/mp4":
+    case "video/quicktime": return ["ftyp", "moov", "mdat", "free", "wide", "skip"].some((box) => at(b, 4, box)); // older .mov files start with other parts
+    default: return false;
+  }
+}
+
 export async function saveUpload(buffer, { contentType, filename, uploadedBy }) {
   const id = randomUUID();
   if (isDBConnected()) {

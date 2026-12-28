@@ -208,8 +208,8 @@ for (const id of ["p:nope", "c:nope", "n:99", "n:-1", "h:constructor", "o:1", "_
 
 // ---- orders: only those of the number that is writing
 const order = async (who, phone, email) => (await call(who, "POST", "/orders", { items: [{ slug: X.slug, sku: X.variants[0].sku, quantity: 1 }], customer: { name: "Buyer Secretname", phone, email }, shippingAddress: { line1: "12 Hidden Lane", city: "Pune", state: "Maharashtra", pincode: "411001" } })).body.order;
-await call("ann", "POST", "/auth/register", { name: "Ann Rao", email: "ann@x.test", password: "Password1", phone: "9811100002" });
-await call("bea", "POST", "/auth/register", { name: "Bea Das", email: "bea@x.test", password: "Password1", phone: "9811100004" });
+await call("ann", "POST", "/auth/register", { name: "Ann Rao", email: "ann@x.test", password: "Monsoon-77x", phone: "9811100002" });
+await call("bea", "POST", "/auth/register", { name: "Bea Das", email: "bea@x.test", password: "Monsoon-77x", phone: "9811100004" });
 const mine = await order("bea", "9811100001", "bea@x.test");
 const other = await order("ann", "9811100003", "ann@x.test");
 m = await say(A, { press: "orders" });

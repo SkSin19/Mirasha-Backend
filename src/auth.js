@@ -1,17 +1,20 @@
-import { randomBytes, scrypt as scryptCb, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, scrypt as scryptCb, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 import jwt from "jsonwebtoken";
 import { collection } from "./store/index.js";
+import { isLive } from "./config/db.js";
 
 const scrypt = promisify(scryptCb);
 
 export const SESSION_COOKIE = "mirasha_session";
 const SESSION_DAYS = 7;
+const DEVICE_COOKIE = "mirasha_device";
+const DEVICE_DAYS = 180;
 
 export function secret() {
   const s = process.env.JWT_SECRET;
   if (s && s.length >= 32) return s;
-  if (process.env.NODE_ENV === "production") throw new Error("JWT_SECRET must be set (32+ characters) in production");
+  if (isLive()) throw new Error("JWT_SECRET must be set (32+ characters) in production");
   return "dev-only-insecure-secret-change-me-0123456789";
 }
 
@@ -65,8 +68,8 @@ export async function ensureAdminAccounts() {
   const users = collection("users");
   for (const { email, password } of adminAccounts()) {
     if (await users.findOne({ email })) continue;
-    if (password.length < 8) {
-      console.warn(`[admin] ${email}: no account and no initial password (8+ chars) in ADMIN_ACCOUNTS - skipped`);
+    if (password.length < 8 || /^change-?me/i.test(password)) {
+      console.warn(`[admin] ${email}: no account and no real initial password (8+ chars, not the example) in ADMIN_ACCOUNTS - skipped`);
       continue;
     }
     const name = email.split("@")[0].replace(/[._-]admin$/, "").replace(/[._-]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
@@ -81,14 +84,36 @@ export const adminPath = () => process.env.ADMIN_PATH || null;
 // ---------- sessions ----------
 
 export function setSession(res, user) {
-  const token = jwt.sign({ sub: user._id, v: user.sessionVersion ?? 0 }, secret(), { expiresIn: `${SESSION_DAYS}d` });
-  res.cookie(SESSION_COOKIE, token, {
-    httpOnly: true,
-    sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
-    maxAge: SESSION_DAYS * 24 * 60 * 60 * 1000,
-    path: "/",
-  });
+  const token = jwt.sign({ sub: user._id, v: user.sessionVersion ?? 0 }, secret(), { expiresIn: `${SESSION_DAYS}d`, jwtid: randomUUID() });
+  const options = { httpOnly: true, sameSite: "lax", secure: isLive(), path: "/" };
+  res.cookie(SESSION_COOKIE, token, { ...options, maxAge: SESSION_DAYS * 24 * 60 * 60 * 1000 });
+  const ids = [user.email, user.phoneVerified && user.phone].filter(Boolean).map(deviceId);
+  res.cookie(DEVICE_COOKIE, jwt.sign({ ids }, secret(), { expiresIn: `${DEVICE_DAYS}d`, audience: "device" }), { ...options, maxAge: DEVICE_DAYS * 24 * 60 * 60 * 1000 });
+}
+
+const deviceId = (id) => createHmac("sha256", secret()).update(`device:${id}`).digest("hex").slice(0, 32);
+
+/**
+ * Has somebody signed in to this account (email or mobile number) in this browser before? It gives no access.
+ * It only means that a stranger's wrong passwords can't lock the owner out.
+ */
+export function knownDevice(req, id) {
+  try {
+    return jwt.verify(req.cookies?.[DEVICE_COOKIE] ?? "", secret(), { audience: "device" }).ids.includes(deviceId(id));
+  } catch {
+    return false;
+  }
+}
+
+/** Signing out ends this session on the server too, so a copy of its cookie is worth nothing any more. */
+export async function endSession(req) {
+  if (!req.user) return;
+  const { jti, exp } = jwt.decode(req.cookies[SESSION_COOKIE]) ?? {};
+  if (!jti) return; // signed in before sessions had an id
+  const ended = collection("ended_sessions");
+  const now = Date.now() / 1000;
+  for (const s of await ended.find({})) if (s.exp < now) await ended.deleteOne({ _id: s._id }); // expired by themselves
+  await ended.insertOne({ _id: jti, exp }).catch((err) => err.code !== 11000 && Promise.reject(err)); // signed out twice
 }
 
 export function clearSession(res) {
@@ -97,7 +122,7 @@ export function clearSession(res) {
 
 export function publicUser(u) {
   if (!u) return null;
-  const { passwordHash, ...rest } = u;
+  const { passwordHash, sessionVersion, ...rest } = u;
   return rest;
 }
 
@@ -107,8 +132,9 @@ export async function attachUser(req, _res, next) {
   const token = req.cookies?.[SESSION_COOKIE];
   if (token) {
     try {
-      const { sub, v = 0 } = jwt.verify(token, secret());
-      const user = sub ? await collection("users").findOne({ _id: sub }) : null;
+      const { sub, v = 0, jti } = jwt.verify(token, secret());
+      const ended = jti && (await collection("ended_sessions").findOne({ _id: jti }));
+      const user = sub && !ended ? await collection("users").findOne({ _id: sub }) : null;
       // v changes with the password, which signs out every other device
       if (user && !user.blocked && v === (user.sessionVersion ?? 0)) req.user = user;
     } catch {

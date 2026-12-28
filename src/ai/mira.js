@@ -23,6 +23,16 @@ const MODEL = process.env.CHAT_MODEL || "claude-haiku-5-5";
 const MAX_ROUNDS = 5; // times the model may look things up for one question
 const MAX_RESULT = 14_000; // characters of one tool's answer
 
+// AI answers in one day, all visitors together: a ceiling on the bill. After that the simple answers take over.
+const DAILY = Number(process.env.CHAT_DAILY_LIMIT) || 1500;
+const today = { day: "", count: 0 };
+function overBudget() {
+  const day = new Date().toISOString().slice(0, 10);
+  if (today.day !== day) Object.assign(today, { day, count: 0 });
+  if (++today.count === DAILY + 1) console.error("[chat] daily limit reached (CHAT_DAILY_LIMIT)");
+  return today.count > DAILY;
+}
+
 const client = process.env.ANTHROPIC_API_KEY ? new Anthropic() : null;
 
 const ROLE_RULES = {
@@ -71,9 +81,9 @@ const addUsage = (a, b = {}) => Object.fromEntries(["input_tokens", "output_toke
 /**
  * Answers the last message of `history` ([{ role, content }], ending with the person's question).
  * `onText` gets the answer piece by piece. Returns { text, buttons: [{ label, url }] }, or null when
- * `signal` stopped it. Throws only when the connection broke in the middle of an answer.
+ * `signal` stopped it. `simple`: without the AI. Throws only when the connection broke in the middle of an answer.
  */
-export async function answer({ history, user, role, channel = "website", onText = () => {}, signal }) {
+export async function answer({ history, user, role, channel = "website", simple = false, onText = () => {}, signal }) {
   const question = history.at(-1).content;
   const shown = [];
   const ctx = { user, role, show: (list) => list.forEach((b) => shown.length < 4 && !shown.some((s) => s.url === b.url) && shown.push(b)) };
@@ -93,7 +103,7 @@ export async function answer({ history, user, role, channel = "website", onText 
     await log();
     return { text, buttons: a.buttons };
   };
-  if (!client) return basic();
+  if (!client || simple || overBudget()) return basic();
 
   try {
     const hits = await retrieve(question, 4);

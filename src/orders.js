@@ -110,9 +110,10 @@ export async function claimOrders(user) {
   for (const o of await orders.find({ userId: null })) if (cleanPhone(o.customer?.phone) === user.phone) await orders.updateOne({ _id: o._id }, { userId: user._id });
 }
 
-/** Name, email and address from the latest order with this mobile number. */
+/** Name, email and address from the latest order with this mobile number. Not from an order that somebody
+ * placed with their own account, for example a gift to this number. */
 export async function detailsForPhone(phone) {
-  const o = (await collection("orders").find({}, { sort: { createdAt: -1 } })).find((x) => cleanPhone(x.customer?.phone) === phone);
+  const o = (await collection("orders").find({}, { sort: { createdAt: -1 } })).find((x) => !x.userId && cleanPhone(x.customer?.phone) === phone);
   if (!o) return null;
   const a = o.shippingAddress;
   return { name: o.customer?.name ?? "", email: o.customer?.email ?? "", address: a?.line1 ? { line1: a.line1, line2: a.line2 ?? "", city: a.city ?? "", state: a.state ?? "", pincode: a.pincode ?? "" } : null };

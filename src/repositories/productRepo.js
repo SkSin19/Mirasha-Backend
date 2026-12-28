@@ -26,7 +26,7 @@ export async function listProducts({ category, q, featured, bestseller, combos, 
       (combos === undefined || isCombo(p) === combos) &&
       (!found || found.has(p.slug))
   );
-  items = items.sort(SORTS[sort] ?? SORTS.featured);
+  items = items.sort(Object.hasOwn(SORTS, sort) ? SORTS[sort] : SORTS.featured);
   // the home screen follows the order of its collection in Shopify
   if (home) items = items.sort((a, b) => (a.homeOrder ?? 999) - (b.homeOrder ?? 999));
   items = items.map((p) => ({ ...p, isCombo: isCombo(p) }));

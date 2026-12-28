@@ -2,8 +2,9 @@
 //   shopify.mjs  products, stock, collections, coupons, checkout, orders and webhooks, against a stand-in Shopify
 //   site.mjs     accounts, orders, reviews, admin, the assistant, against a stand-in AI
 //   whatsapp.mjs the WhatsApp bot and the notices to search engines, against stand-ins for both
+//   security.mjs attacks: becoming an admin, guessing, flooding, odd input, the live server's own rules
 // They work on a copy of src/ in tests/.tmp with its own empty data, and never read .env, so the
-// real database, the real shop and backend/.data are out of reach. Ports used: 4197-4199, 4294-4299.
+// real database, the real shop and backend/.data are out of reach. Ports used: 4197-4199, 4293-4299.
 import { spawn } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -28,7 +29,7 @@ await Promise.all([
   schema("storefront.graphql", "https://shopify.dev/storefront-graphql-direct-proxy/2026-10"),
 ]);
 
-for (const name of ["api", "api2", "api3"]) {
+for (const name of ["api", "api2", "api3", "api4"]) {
   rmSync(join(tmp, name), { recursive: true, force: true });
   cpSync(join(here, "../src"), join(tmp, name, "src"), { recursive: true });
   cpSync(join(here, "../package.json"), join(tmp, name, "package.json"));
@@ -55,5 +56,5 @@ function suite(name) {
     });
   });
 }
-const results = await Promise.all([suite("shopify.mjs"), suite("site.mjs"), suite("whatsapp.mjs")]);
+const results = await Promise.all([suite("shopify.mjs"), suite("site.mjs"), suite("whatsapp.mjs"), suite("security.mjs")]);
 process.exit(results.every(Boolean) ? 0 : 1);

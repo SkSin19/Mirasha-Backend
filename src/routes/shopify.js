@@ -8,6 +8,8 @@ import { schedulePull } from "../shopify-sync.js";
 import { cleanPhone } from "../otp.js";
 import { createShopifyCheckout, matchVariants, shopifyEnabled, toOrder, toShipment, verifyWebhook } from "../shopify.js";
 import { saveAddress } from "../addresses.js";
+import { perVisitor } from "../limits.js";
+import { text } from "../validate.js";
 
 const router = Router();
 
@@ -20,17 +22,17 @@ router.get("/checkout/config", (_req, res) => {
  * Builds a Shopify cart from the shopper's cart and returns Shopify's checkout URL.
  * Payment, address, shipping and the order itself are all handled by Shopify.
  */
-router.post("/checkout/shopify", requireUser, async (req, res) => {
+router.post("/checkout/shopify", requireUser, perVisitor(30, 15), async (req, res) => {
   if (!shopifyEnabled()) return res.status(503).json({ error: "Online payment isn't switched on yet." });
   // Validates the items against our catalogue (slugs, sizes, quantities) and, for our own
   // coupons, their rules: "first order only" can only be checked here. Codes that exist only in
   // Shopify are checked by Shopify.
-  const code = String(req.body?.couponCode ?? "").trim().toUpperCase();
+  const code = text(req.body?.couponCode, 60).toUpperCase();
   const ours = code ? await collection("coupons").findOne({ code }) : null;
   const quote = await priceCart(req.body?.items, { user: req.user, couponCode: ours ? code : undefined });
   const products = await getProductsBySlugs([...new Set(quote.items.map((l) => l.slug))]);
   const lines = await matchVariants(quote.items, products);
-  const checkout = await createShopifyCheckout({ lines, user: req.user, couponCode: req.body?.couponCode, address: (req.user.addresses ?? []).find((a) => a.id && a.id === req.body?.addressId) });
+  const checkout = await createShopifyCheckout({ lines, user: req.user, couponCode: code, address: (req.user.addresses ?? []).find((a) => a.id && a.id === req.body?.addressId) });
   res.json({ checkoutUrl: checkout.checkoutUrl });
 });
 
@@ -107,11 +109,11 @@ async function saveOrder(payload, topic, again = false) {
   const byName = new Map(products.map((p) => [p.name.toLowerCase(), p.slug]));
   const next = toOrder(payload, { slugFor: (l) => bySku.get(String(l.sku ?? "").toLowerCase()) ?? byName.get(String(l.title ?? "").toLowerCase()) ?? null });
 
-  // Link it to the shopper's account: the id we put on the cart, else the same email.
+  // Link it to the shopper's account: the id we put on the cart, else the confirmed mobile number. An email, or
+  // a number nobody confirmed, isn't enough: anyone can type somebody else's, and would then see their name and address.
   let userId = null;
   const buyer = next.linkedUserId; // signed in here when they went to pay
   if (next.linkedUserId) userId = (await collection("users").findOne({ _id: next.linkedUserId }))?._id ?? null;
-  if (!userId && next.customer.email) userId = (await collection("users").findOne({ email: next.customer.email.toLowerCase() }))?._id ?? null;
   const phone = cleanPhone(next.customer.phone);
   if (!userId && phone) userId = (await collection("users").findOne({ phone, phoneVerified: true }))?._id ?? null;
   delete next.linkedUserId;
@@ -136,7 +138,7 @@ async function saveOrder(payload, topic, again = false) {
       summary: `Shopify order ${order.orderNumber} - ₹${order.total} (${order.financialStatus ?? "pending"})`,
     });
     // An address typed on the payment page is kept too. Only with the first message, so one the
-    // customer removes later doesn't come back, and never for an account matched by email alone.
+    // customer removes later doesn't come back, and never for an account that was only matched.
     const to = payload.shipping_address;
     if (to && buyer && buyer === userId) {
       await saveAddress(userId, { name: to.name || next.customer.name, phone: to.phone, line1: to.address1, line2: to.address2, city: to.city, state: to.province, pincode: to.zip }, { fromOrder: true }).catch(() => {});

@@ -4,6 +4,8 @@ import rateLimit from "express-rate-limit";
 import { randomUUID } from "node:crypto";
 import { collection } from "../store/index.js";
 import { requireUser } from "../auth.js";
+import { text } from "../validate.js";
+import { queue } from "../turn.js";
 import { publicOrder, REQUEST_TYPES } from "../orders.js";
 import { boughtBy, isPublic, photoType, publicReview, savePhoto, saveReview } from "../reviews.js";
 
@@ -26,19 +28,25 @@ router.get("/account/orders/:id", async (req, res) => {
   res.json({ order: await publicOrder(order, await collection("products").find({})) });
 });
 
+const oneByOne = queue();
+
 /** Cancel / return / help. The shop team answers it in the admin panel; refunds are made in Shopify. */
 router.post("/account/orders/:id/requests", writeLimiter, async (req, res) => {
+  const updated = await oneByOne(() => addRequest(req));
+  res.status(201).json({ order: await publicOrder(updated, await collection("products").find({})) });
+});
+
+async function addRequest(req) {
   const order = await collection("orders").findOne({ _id: req.params.id, userId: req.user._id });
   if (!order) throw fail(404, "We couldn't find this order.");
   const type = String(req.body?.type ?? "");
   if (!Object.hasOwn(REQUEST_TYPES, type)) throw fail(400, "Unknown request");
   if (!REQUEST_TYPES[type](order)) throw fail(409, type === "cancel" ? "This order can't be cancelled any more. You can ask for a return once it arrives." : "This order can't be returned yet.");
   if ((order.requests ?? []).some((r) => r.type === type && r.status === "open")) throw fail(409, "You've already sent this request. We'll get back to you soon.");
-  const request = { id: randomUUID(), type, reason: String(req.body?.reason ?? "").trim().slice(0, 120), message: String(req.body?.message ?? "").trim().slice(0, 1000), status: "open", at: new Date().toISOString() };
+  const request = { id: randomUUID(), type, reason: text(req.body?.reason, 120), message: text(req.body?.message, 1000), status: "open", at: new Date().toISOString() };
   if (type === "help" && !request.message) throw fail(400, "Please tell us what you need help with.");
-  const updated = await collection("orders").updateOne({ _id: order._id }, { requests: [...(order.requests ?? []), request] });
-  res.status(201).json({ order: await publicOrder(updated, await collection("products").find({})) });
-});
+  return collection("orders").updateOne({ _id: order._id }, { requests: [...(order.requests ?? []), request] });
+}
 
 // ---------- reviews ----------
 

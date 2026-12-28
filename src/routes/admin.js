@@ -4,12 +4,14 @@ import { publicUser, requireAdmin } from "../auth.js";
 import { syncProducts } from "../store/seed.js";
 import { invalidateIndex } from "../ai/retriever.js";
 import { audit, diff, labelOf } from "../audit.js";
-import { ALLOWED_TYPES, saveUpload } from "../uploads.js";
+import { ALLOWED_TYPES, looksLike, saveUpload } from "../uploads.js";
 import { refreshSite } from "../site-refresh.js";
 import { compareCoupons, couponDeleted, couponSaved, pushCoupon } from "../shopify-coupons.js";
 import { REVENUE_STATUSES, shopStats } from "../stats.js";
 import { deleteReview, setReviewStatus } from "../reviews.js";
 import { compare, keepCurrent, noteEdit, pullChanges, pullProduct, pushAll, pushDelete, pushEdit, pushNew, schedulePull, setSyncEnabled, syncEnabled } from "../shopify-sync.js";
+import { checked, clean, text } from "../validate.js";
+import { perVisitor } from "../limits.js";
 import { listChats, openChat, replyAs, setHuman } from "../whatsapp.js";
 
 // Everything here is behind requireAdmin (session + allow-listed email). Non-admins get 404s.
@@ -38,8 +40,8 @@ router.get("/admin/stats", async (_req, res) => {
 // ---------- orders ----------
 
 router.get("/admin/orders", async (req, res) => {
-  const { status, q } = req.query;
-  const needle = String(q ?? "").toLowerCase();
+  const [status, q] = [text(req.query.status, 40), text(req.query.q, 200)];
+  const needle = q.toLowerCase();
   const orders = (await collection("orders").find(status ? { status } : {}, { sort: { createdAt: -1 } })).filter(
     (o) => !needle || [o.orderNumber, o.shopifyNumber, o.customer?.name, o.customer?.email, o.customer?.phone].some((s) => s?.toLowerCase().includes(needle))
   );
@@ -61,10 +63,10 @@ router.patch("/admin/orders/:id", async (req, res) => {
     const { id, status, reply } = req.body.request;
     if (!["open", "accepted", "declined", "done"].includes(status)) throw fail(400, "Unknown answer");
     if (!(order.requests ?? []).some((r) => r.id === id)) throw fail(404, "Request not found");
-    set.requests = order.requests.map((r) => (r.id === id ? { ...r, status, reply: String(reply ?? "").trim().slice(0, 1000), answeredBy: req.user.email, answeredAt: new Date().toISOString() } : r));
+    set.requests = order.requests.map((r) => (r.id === id ? { ...r, status, reply: text(reply, 1000), answeredBy: req.user.email, answeredAt: new Date().toISOString() } : r));
   }
-  if (typeof req.body?.trackingNumber === "string") set.trackingNumber = req.body.trackingNumber.trim();
-  if (typeof req.body?.note === "string") set.adminNote = req.body.note;
+  if (typeof req.body?.trackingNumber === "string") set.trackingNumber = text(req.body.trackingNumber, 100);
+  if (typeof req.body?.note === "string") set.adminNote = text(req.body.note, 5000);
   const updated = await collection("orders").updateOne({ _id: order._id }, set);
   const { timeline, ...logged } = set;
   await audit(req, { action: "update", resource: "orders", target: { id: order._id, label: order.orderNumber }, changes: diff(pick(order, Object.keys(logged)), logged) });
@@ -105,6 +107,7 @@ router.get("/admin/users", async (_req, res) => {
 });
 
 router.patch("/admin/users/:id", async (req, res) => {
+  if (typeof req.body?.blocked !== "boolean") throw fail(400, "Expected { blocked: true or false }");
   if (req.params.id === req.user._id) throw fail(400, "You can't block your own account");
   const before = await collection("users").findOne({ _id: req.params.id });
   const user = await collection("users").updateOne({ _id: req.params.id }, { blocked: Boolean(req.body?.blocked) });
@@ -120,8 +123,8 @@ router.get("/admin/settings", async (_req, res) => {
 });
 
 router.put("/admin/settings", async (req, res) => {
-  const { key, ...set } = strip(req.body ?? {});
   const before = await collection("settings").findOne({ key: "site" });
+  const set = checked("settings", req.body, before);
   const settings = await collection("settings").updateOne({ key: "site" }, set);
   await audit(req, { action: "update", resource: "settings", target: { id: "site", label: "Site settings" }, changes: diff(pick(before, Object.keys(set)), set) });
   res.json({ settings });
@@ -224,7 +227,7 @@ router.get("/admin/whatsapp/:phone", async (req, res) => {
   res.json({ chat: await openChat(req.params.phone) });
 });
 
-router.post("/admin/whatsapp/:phone/reply", async (req, res) => {
+router.post("/admin/whatsapp/:phone/reply", perVisitor(60, 5), async (req, res) => {
   const chat = await replyAs(req.user, req.params.phone, req.body?.text);
   await audit(req, { action: "reply", resource: "whatsapp", target: { id: chat.phone, label: chat.name || `+${chat.phone}` }, summary: `answered ${chat.name || `+${chat.phone}`} on WhatsApp` });
   res.json({ chat });
@@ -269,7 +272,7 @@ for (const [name, { unique, required, normalize = (d) => d }] of Object.entries(
   });
 
   router.post(`/admin/${name}`, async (req, res) => {
-    const doc = normalize(strip(req.body ?? {}));
+    const doc = normalize(checked(name, strip(req.body ?? {})));
     const missing = required.filter((f) => doc[f] === undefined || doc[f] === "");
     if (missing.length) throw fail(400, `Missing: ${missing.join(", ")}`);
     if (unique && (await collection(name).findOne({ [unique]: doc[unique] }))) throw fail(409, `${unique} "${doc[unique]}" already exists`);
@@ -284,13 +287,13 @@ for (const [name, { unique, required, normalize = (d) => d }] of Object.entries(
   router.put(`/admin/${name}/:id`, async (req, res) => {
     // sizes as they were when the editor opened (baseStock: sent by older versions of the site)
     const { baseVariants, baseStock, ...body } = req.body ?? {};
-    const doc = normalize(strip(body));
+    const before = await collection(name).findOne({ _id: req.params.id });
+    if (!before) throw fail(404, "Not found");
+    const doc = normalize(checked(name, strip(body), before));
     if (unique && doc[unique]) {
       const clash = await collection(name).findOne({ [unique]: doc[unique] });
       if (clash && clash._id !== req.params.id) throw fail(409, `${unique} "${doc[unique]}" already exists`);
     }
-    const before = await collection(name).findOne({ _id: req.params.id });
-    if (!before) throw fail(404, "Not found");
     let edited = false;
     if (name === "products") {
       if (doc.variants) doc.variants = keepCurrent(doc.variants, before, baseVariants ?? (baseStock && Object.fromEntries(Object.entries(baseStock).map(([sku, stock]) => [sku, { stock }]))));
@@ -319,12 +322,18 @@ for (const [name, { unique, required, normalize = (d) => d }] of Object.entries(
 
 // ---------- inline page content (site text edited on the storefront) ----------
 
+const categoryText = (key) => /^category\.([\w-]+)\.(name|description)$/.exec(key) ?? [];
+
 // One document per text key, e.g. { key: "home.stats.0.value", value: "2.4 lakh+" }.
 router.put("/admin/page-content", async (req, res) => {
   const changes = req.body?.changes;
   if (!changes || typeof changes !== "object" || Array.isArray(changes)) throw fail(400, "Expected { changes: { key: value } }");
   const col = collection("page_content");
   const logged = [];
+  for (const [key, value] of Object.entries(changes)) {
+    const part = categoryText(key)[2];
+    if (part && typeof value === "string") checked("categories", { [part]: value }, {}); // the same rules as in the panel
+  }
   for (const [key, value] of Object.entries(changes).slice(0, 500)) {
     if (!/^[\w.-]{1,120}$/.test(key)) throw fail(400, `Bad key: ${key}`);
     const existing = await col.findOne({ key });
@@ -335,7 +344,8 @@ router.put("/admin/page-content", async (req, res) => {
       }
       continue;
     }
-    if (typeof value === "string" && value.length > 20000) throw fail(400, `${key} is too long`);
+    if (typeof value !== "string") throw fail(400, `${key}: expected text`);
+    if (value.length > 20000) throw fail(400, `${key} is too long`);
     if (existing) {
       if (JSON.stringify(existing.value) === JSON.stringify(value)) continue;
       await col.updateOne({ key }, { value, updatedBy: req.user.email });
@@ -349,7 +359,7 @@ router.put("/admin/page-content", async (req, res) => {
   }
   // a category's name or description typed on the page is the category's own, so Shopify gets it too
   for (const { field, to } of logged) {
-    const [, slug, part] = /^category\.([\w-]+)\.(name|description)$/.exec(field) ?? [];
+    const [, slug, part] = categoryText(field);
     if (!slug || typeof changes[field] !== "string") continue;
     await collection("categories").updateOne({ slug }, { [part]: to });
     await col.deleteOne({ key: field });
@@ -361,12 +371,22 @@ router.put("/admin/page-content", async (req, res) => {
 
 // ---------- uploads (images / videos) ----------
 
+/** The original name, only for the log: without folders and odd characters. */
+function fileName(header) {
+  let name = String(header ?? "");
+  try {
+    name = decodeURIComponent(name);
+  } catch {} // not encoded: take it as it is
+  return clean(name).split(/[\\/]/).pop().replace(/[<>:"|?*]/g, "").trim().slice(0, 200) || "upload";
+}
+
 // Raw body upload: Content-Type is the file type, X-Filename the original name.
-router.post("/admin/uploads", express.raw({ type: () => true, limit: "80mb" }), async (req, res) => {
+router.post("/admin/uploads", perVisitor(100, 15), express.raw({ type: () => true, limit: "80mb" }), async (req, res) => {
   const contentType = String(req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
   if (!ALLOWED_TYPES.has(contentType)) throw fail(415, "Only JPG, PNG, WebP, GIF, AVIF images and MP4/WebM/MOV videos can be uploaded");
   if (!Buffer.isBuffer(req.body) || req.body.length === 0) throw fail(400, "Empty file");
-  const filename = decodeURIComponent(String(req.headers["x-filename"] ?? "upload")).slice(0, 200);
+  const filename = fileName(req.headers["x-filename"]);
+  if (!looksLike(req.body, contentType)) throw fail(415, "This file isn't what its name says. Please choose another one.");
   const saved = await saveUpload(req.body, { contentType, filename, uploadedBy: req.user.email });
   await audit(req, { action: "upload", resource: "uploads", target: { id: saved.id, label: filename }, summary: `uploaded ${contentType.startsWith("video") ? "video" : "image"} "${filename}" (${(req.body.length / 1048576).toFixed(1)} MB)` });
   res.status(201).json(saved);
@@ -375,15 +395,14 @@ router.post("/admin/uploads", express.raw({ type: () => true, limit: "80mb" }), 
 // ---------- activity log ----------
 
 router.get("/admin/audit-logs", async (req, res) => {
-  const { admin, resource, q } = req.query;
-  const needle = String(q ?? "").toLowerCase();
+  const [admin, resource, needle] = [text(req.query.admin, 254), text(req.query.resource, 60), text(req.query.q, 200).toLowerCase()];
   const logs = (await collection("audit_logs").find({}, { sort: { at: -1 } })).filter(
     (l) =>
       (!admin || l.admin?.email === admin) &&
       (!resource || l.resource === resource) &&
       (!needle || [l.summary, l.targetLabel, l.admin?.email, ...(l.changes ?? []).map((c) => c.field)].some((s) => String(s ?? "").toLowerCase().includes(needle)))
   );
-  const limit = Math.min(Number(req.query.limit) || 300, 1000);
+  const limit = Math.min(Math.max(1, Math.floor(Number(req.query.limit)) || 300), 1000);
   res.json({
     logs: logs.slice(0, limit),
     total: logs.length,

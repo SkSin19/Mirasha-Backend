@@ -3,7 +3,12 @@ import { collection } from "../store/index.js";
 import { getProductsBySlugs } from "../repositories/productRepo.js";
 import { requireUser } from "../auth.js";
 import { nextOrderNumber } from "../orders.js";
-import { saveAddress } from "../addresses.js";
+import { cleanAddresses, saveAddress } from "../addresses.js";
+import { cleanPhone } from "../otp.js";
+import { shopifyEnabled } from "../shopify.js";
+import { email, personName } from "../validate.js";
+import { perVisitor } from "../limits.js";
+import { queue } from "../turn.js";
 
 const router = Router();
 
@@ -20,7 +25,8 @@ const savingOf = (coupon, subtotal) => (coupon.type === "flat" ? Math.min(coupon
 async function couponProblem(coupon, { subtotal, itemCount, user }) {
   if (subtotal < (coupon.minOrder ?? 0)) return `Add items worth ₹${coupon.minOrder - subtotal} more to use ${coupon.code}`;
   if (itemCount < (coupon.minItems ?? 0)) return `${coupon.code} needs at least ${coupon.minItems} items in your cart`;
-  if (coupon.firstOrderOnly && user && (await collection("orders").count({ userId: user._id })) > 0) return `${coupon.code} is only valid on your first order`;
+  // by account or by email: an order can come in without being linked to the account
+  if (coupon.firstOrderOnly && user && (await collection("orders").find({})).some((o) => o.userId === user._id || o.customer?.email?.toLowerCase() === user.email)) return `${coupon.code} is only valid on your first order`;
   return null;
 }
 
@@ -37,15 +43,20 @@ async function applyCoupon(code, cart) {
 // Prices are always recomputed here from the catalogue - never trust client totals.
 export async function priceCart(items = [], { couponCode, user } = {}) {
   if (!Array.isArray(items) || items.length === 0) throw fail(400, "Cart is empty");
+  if (items.length > 100) throw fail(400, "There are too many different items in your cart.");
   if (!items.every((i) => i && typeof i.slug === "string" && typeof i.sku === "string")) throw fail(400, "Something in your cart isn't valid. Please remove it and add it again.");
 
   const products = await getProductsBySlugs([...new Set(items.map((i) => i.slug))]);
+  const wanted = new Map(); // the same size can come on several lines; together they must not exceed the limits
   const lines = items.map(({ slug, sku, quantity }) => {
     const product = products.find((p) => p.slug === slug);
     const variant = product?.variants.find((v) => v.sku === sku);
     const qty = Math.floor(Number(quantity));
     if (!variant || !(qty >= 1 && qty <= 20)) throw fail(400, `Invalid item: ${slug}/${sku}`);
-    if (variant.stock < qty) throw fail(409, `${product.name} is out of stock`);
+    const all = (wanted.get(variant) ?? 0) + qty;
+    wanted.set(variant, all);
+    if (all > 20) throw fail(400, `You can order up to 20 of ${product.name} at once.`);
+    if (variant.stock < all) throw fail(409, `${product.name} is out of stock`);
     return { slug, name: product.name, sku, label: variant.label, unitPrice: variant.price, quantity: qty, lineTotal: variant.price * qty };
   });
 
@@ -58,7 +69,10 @@ export async function priceCart(items = [], { couponCode, user } = {}) {
   return { items: lines, subtotal, discount, coupon, shipping, total: afterDiscount + shipping, currency: "INR" };
 }
 
-router.post("/cart/quote", async (req, res) => {
+// secret coupons can't be found by trying: 40 wrong codes in 15 minutes
+const couponLimiter = perVisitor(40, 15, { skip: (req) => !req.body?.couponCode, skipSuccessfulRequests: true, message: { error: "Too many coupon codes tried - please try again in a few minutes." } });
+
+router.post("/cart/quote", couponLimiter, async (req, res) => {
   res.json(await priceCart(req.body?.items, { couponCode: req.body?.couponCode, user: req.user }));
 });
 
@@ -81,20 +95,28 @@ router.get("/coupons", async (_req, res) => {
   res.json({ coupons: coupons.map((c) => ({ code: c.code, description: c.description ?? "" })) });
 });
 
+const newOrder = queue(); // two orders at once must not get the same number
+const orderLimiter = perVisitor(15, 15, { message: { error: "Too many orders in a short time - please try again in a few minutes." } });
+
+// The website's own checkout, for when no online payment is connected. With Shopify connected every order has to
+// come from its payment page: one made here would look like a real order that is still to be paid.
 // Buying requires an account (the storefront also sends signed-out shoppers to /login first).
-router.post("/orders", requireUser, async (req, res) => {
+router.post("/orders", requireUser, orderLimiter, async (req, res) => {
+  if (shopifyEnabled()) throw fail(409, "Please go back to your cart and continue to payment there.");
   const quote = await priceCart(req.body?.items, { couponCode: req.body?.couponCode, user: req.user });
-  const { customer, shippingAddress } = req.body ?? {};
-  if (!customer?.name || !customer?.phone || !shippingAddress?.line1 || !shippingAddress?.pincode) throw fail(400, "Please complete your contact and delivery details");
-  const order = await collection("orders").insertOne({
+  const customer = { name: personName(req.body?.customer?.name), email: email(req.body?.customer?.email) || req.user.email, phone: cleanPhone(req.body?.customer?.phone) };
+  if (!customer.name || !customer.phone) throw fail(400, "Please complete your contact and delivery details");
+  const [{ line1, line2, city, state, pincode }] = cleanAddresses([req.body?.shippingAddress ?? {}]);
+  const shippingAddress = { line1, line2, city, state, pincode };
+  const order = await newOrder(async () => collection("orders").insertOne({
     orderNumber: await nextOrderNumber(),
     ...quote,
     userId: req.user?._id ?? null,
-    customer: { name: String(customer.name), email: String(customer.email ?? ""), phone: String(customer.phone) },
+    customer,
     shippingAddress,
     status: "pending_payment",
     timeline: [{ status: "pending_payment", at: new Date().toISOString() }],
-  });
+  }));
 
   // what they typed to order stays on their account until they remove it
   const saved = await saveAddress(req.user._id, { ...shippingAddress, name: customer.name, phone: customer.phone }).catch(() => null);

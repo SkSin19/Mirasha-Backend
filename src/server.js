@@ -6,7 +6,10 @@ import cookieParser from "cookie-parser";
 import { connectDB } from "./config/db.js";
 import { storeKind } from "./store/index.js";
 import { addNewSettings, adoptCategoryText, seedIfEmpty } from "./store/seed.js";
-import { attachUser, ensureAdminAccounts } from "./auth.js";
+import { attachUser, ensureAdminAccounts, secret } from "./auth.js";
+import { clientIp } from "./client-ip.js";
+import { generalLimit, webhookLimit } from "./limits.js";
+import { cleanInput, ownPagesOnly } from "./validate.js";
 import productRoutes from "./routes/products.js";
 import orderRoutes from "./routes/orders.js";
 import accountRoutes from "./routes/account.js";
@@ -22,22 +25,31 @@ import { renumberOrders } from "./orders.js";
 import { startSync } from "./shopify-sync.js";
 import { notFound, errorHandler } from "./middleware/error.js";
 
+secret(); // stops here when the live server has no JWT_SECRET, not at the first sign-in
+
 const app = express();
 const PORT = process.env.PORT || 4000;
 
-// The storefront proxies /api/* to this server, so trust one proxy hop for client IPs
-// (used by the rate limiters).
 app.set("trust proxy", 1);
+app.use(clientIp);
 // cross-origin resource policy relaxed so uploaded media can also be loaded straight from the API origin
 app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
 app.use(cors({ origin: (process.env.CLIENT_ORIGIN || "http://localhost:3000").split(","), credentials: true }));
 // Shopify signs the exact request bytes, so this one route reads the raw body (before express.json).
-app.post("/api/shopify/webhooks", express.raw({ type: "*/*", limit: "2mb" }), (req, res, next) => shopifyWebhook(req, res).catch(next));
+app.post("/api/shopify/webhooks", webhookLimit, express.raw({ type: "*/*", limit: "2mb" }), (req, res, next) => shopifyWebhook(req, res).catch(next));
 // the same for WhatsApp
-app.get("/api/whatsapp/webhook", verifyWebhook);
-app.post("/api/whatsapp/webhook", express.raw({ type: "*/*", limit: "3mb" }), (req, res, next) => whatsappWebhook(req, res).catch((err) => (res.headersSent ? console.error("[whatsapp]", err.message) : next(err))));
+app.get("/api/whatsapp/webhook", webhookLimit, verifyWebhook);
+app.post("/api/whatsapp/webhook", webhookLimit, express.raw({ type: "*/*", limit: "3mb" }), (req, res, next) => whatsappWebhook(req, res).catch((err) => (res.headersSent ? console.error("[whatsapp]", err.message) : next(err))));
+app.use(generalLimit);
+app.use(ownPagesOnly);
 app.use(express.json({ limit: "200kb" }));
+app.use(cleanInput);
 app.use(cookieParser());
+// names, addresses and orders must not stay in a browser's or host's memory; photos say otherwise themselves
+app.use("/api", (_req, res, next) => {
+  res.set("Cache-Control", "private, no-store");
+  next();
+});
 app.use(morgan("dev"));
 app.use(attachUser);
 

@@ -3,11 +3,12 @@
 import { collection } from "./store/index.js";
 import { deleteUpload, findUpload, saveUpload, uploadId } from "./uploads.js";
 import { refreshSite } from "./site-refresh.js";
+import { text } from "./validate.js";
+import { queue } from "./turn.js";
 
 export const MAX_PHOTOS = 5;
 const BOUGHT = new Set(["paid", "processing", "shipped", "delivered"]);
 const fail = (status, message) => Object.assign(new Error(message), { status });
-const text = (v, max) => String(v ?? "").trim().slice(0, max);
 
 export const isPublic = (r) => r.status !== "hidden";
 const photoOwner = (user) => `customer:${user._id}`;
@@ -57,6 +58,14 @@ export async function savePhoto(user, buffer, contentType) {
   return url;
 }
 
+/** Photos of a deleted account that never became part of a review. */
+export async function dropPendingPhotos(userId) {
+  const pending = collection("review_photos");
+  const left = await pending.find({ userId });
+  await dropPhotos(left.map((p) => p.url));
+  for (const p of left) await pending.deleteOne({ _id: p._id });
+}
+
 async function checkedPhotos(list, user) {
   const urls = [...new Set((Array.isArray(list) ? list : []).map(String))];
   if (urls.length > MAX_PHOTOS) throw fail(400, `You can add up to ${MAX_PHOTOS} photos.`);
@@ -68,7 +77,10 @@ async function checkedPhotos(list, user) {
   return urls;
 }
 
-export async function saveReview(user, body) {
+const oneByOne = queue(); // otherwise two at once become two reviews by the same person
+export const saveReview = (user, body) => oneByOne(() => writeReview(user, body));
+
+async function writeReview(user, body) {
   const slug = String(body?.slug ?? "");
   const rating = Number(body?.rating);
   if (!Number.isInteger(rating) || rating < 1 || rating > 5) throw fail(400, "Please choose 1 to 5 stars.");

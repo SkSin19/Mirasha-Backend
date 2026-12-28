@@ -5,6 +5,7 @@ import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import jwt from "jsonwebtoken";
 import { collection } from "./store/index.js";
 import { secret } from "./auth.js";
+import { isLive } from "./config/db.js";
 
 const env = (k) => (process.env[k] ?? "").trim();
 const fail = (status, message, code) => Object.assign(new Error(message), { status, code });
@@ -16,7 +17,7 @@ const MAX_PER_HOUR = 5; // per mobile number
 const MAX_PER_DAY = Number(env("OTP_DAILY_LIMIT") || 500); // whole site: a ceiling on the SMS bill
 
 // OTP_TEST=true prints codes in the server log instead of sending them. Never works in production.
-const testMode = () => env("OTP_TEST") === "true" && process.env.NODE_ENV !== "production" && !env("RENDER");
+const testMode = () => env("OTP_TEST") === "true" && !isLive();
 export const otpEnabled = () => testMode() || Boolean(env("MSG91_AUTH_KEY") && env("MSG91_TEMPLATE_ID"));
 
 /** "+91 98765 43210" -> "9876543210"; "" when it isn't an Indian mobile number */
@@ -42,8 +43,17 @@ async function deliver(phone, code) {
   throw fail(502, "We couldn't send the code right now. Please try again in a minute.");
 }
 
-export async function sendOtp(phone, purpose) {
-  if (!otpEnabled()) throw fail(503, "Codes by SMS aren't switched on yet.");
+// One request at a time. Many guesses sent at the same moment would otherwise all be compared before the first
+// one is counted, and several codes would go out at once.
+let line = Promise.resolve();
+const inTurn = (job) => (...args) => {
+  const run = line.then(() => job(...args));
+  line = run.catch(() => {});
+  return run;
+};
+
+/** Checks the limits and saves a new code. Sending it happens outside the queue: the SMS service can be slow. */
+const newCode = inTurn(async (phone, purpose) => {
   const otps = collection("otps");
   const now = Date.now();
   const all = await otps.find({});
@@ -60,16 +70,22 @@ export async function sendOtp(phone, purpose) {
   const code = String(randomInt(0, 1e6)).padStart(6, "0");
   for (const o of mine) if (o.purpose === purpose) await otps.updateOne({ _id: o._id }, { used: true }); // only the newest code works
   const saved = await otps.insertOne({ phone, purpose, hash: hash(phone, purpose, code), sentAt: now, expiresAt: now + VALID_MIN * 60e3, tries: 0, used: false });
+  return { code, saved };
+});
+
+export async function sendOtp(phone, purpose) {
+  if (!otpEnabled()) throw fail(503, "Codes by SMS aren't switched on yet.");
+  const { code, saved } = await newCode(phone, purpose);
   try {
     await deliver(phone, code);
   } catch (err) {
-    await otps.deleteOne({ _id: saved._id });
+    await collection("otps").deleteOne({ _id: saved._id });
     throw err;
   }
   return { resendIn: RESEND_SEC };
 }
 
-export async function checkOtp(phone, purpose, code) {
+export const checkOtp = inTurn(async (phone, purpose, code) => {
   const otps = collection("otps");
   const current = (await otps.find({ phone, purpose, used: false })).sort((a, b) => b.sentAt - a.sentAt)[0];
   if (!current || current.expiresAt < Date.now()) throw fail(400, "This code has expired. Please ask for a new one.");
@@ -78,7 +94,7 @@ export async function checkOtp(phone, purpose, code) {
   const given = Buffer.from(hash(phone, purpose, String(code ?? "").replace(/\D/g, "")));
   if (!timingSafeEqual(given, Buffer.from(current.hash))) throw fail(400, "That code isn't right. Please check it and try again.");
   await otps.updateOne({ _id: current._id }, { used: true });
-}
+});
 
 /** Proof that this number was confirmed, handed to the next step of the form. */
 export const phoneTicket = (phone, purpose, extra = {}) => jwt.sign({ phone, purpose, ...extra }, secret(), { expiresIn: "20m", audience: "phone" });
