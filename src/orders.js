@@ -70,10 +70,10 @@ export async function ordersOf(user) {
   return (await collection("orders").find({}, { sort: { createdAt: -1 } })).filter((o) => o.userId === user._id || cleanPhone(o.customer?.phone) === user.provenPhone);
 }
 
-const canCancel = (o) => ["pending_payment", "paid", "processing"].includes(o.status) && o.fulfillmentStatus !== "partial";
-const canReturn = (o) => o.status === "delivered" || o.status === "shipped";
+// Orders can't be cancelled, returned or refunded. "return" is the report of a damaged or wrong item.
+const canReport = (o) => o.status === "delivered" || o.status === "shipped";
 
-export const REQUEST_TYPES = { cancel: canCancel, return: canReturn, help: () => true };
+export const REQUEST_TYPES = { return: canReport, help: () => true };
 
 /** An order as its customer may see it: no admin links, notes or staff emails. */
 export async function publicOrder(o, products) {
@@ -99,7 +99,7 @@ export async function publicOrder(o, products) {
     shipments: o.shipments?.length ? o.shipments : o.trackingNumber ? [{ company: "", number: o.trackingNumber, url: null, status: null }] : [],
     timeline: (o.timeline ?? []).map(({ status, at }) => ({ status, at })),
     requests: (o.requests ?? []).map(({ id, type, reason, message, status, reply, at }) => ({ id, type, reason, message, status, reply: reply ?? "", at })),
-    can: { cancel: canCancel(o), return: canReturn(o) },
+    can: { return: canReport(o) },
   };
 }
 

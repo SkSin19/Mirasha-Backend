@@ -2,6 +2,7 @@
 // reached. It knows the same facts, with the same limits per role, in simpler words.
 import { collection } from "../store/index.js";
 import { shopStats } from "../stats.js";
+import { visitReport } from "../visits.js";
 import { retrieve } from "./retriever.js";
 import { isOrder, ordersOf } from "../orders.js";
 import { buttons, ownOrder } from "./pages.js";
@@ -12,7 +13,7 @@ const PAGES = [
   [/\bcart\b/, "cart"], [/\bcheck ?out\b/, "checkout"], [/\boffers?\b|\bdeals?\b/, "offers"], [/\bcoupons?\b/, "coupons"], [/\baddress(es)?\b/, "addresses"],
   [/\bwish ?list\b|\bsaved\b/, "saved"], [/\bmy reviews?\b/, "my_reviews"], [/\b(password|security)\b/, "security"], [/\b(profile|personal details)\b/, "details"], [/\baccount\b/, "account"],
   [/\borders?\b/, "orders"], [/\b(sign|log) ?in\b/, "sign_in"], [/\b(journal|blog|articles?)\b/, "journal"], [/\bprivacy\b/, "policy_privacy"], [/\bterms\b/, "policy_terms"],
-  [/\breturns?\b|\brefunds?\b/, "policy_returns"], [/\b(shipping|delivery)\b/, "policy_shipping"], [/\bwhats ?app\b/, "whatsapp"], [/\bcontact\b/, "contact"], [/\bshop\b|\ball products\b/, "shop"], [/\bhome ?page\b/, "home"],
+  [/\breturns?\b|\brefunds?\b|\bexchange\b|\bcancel/, "policy_returns"], [/\b(shipping|delivery)\b/, "policy_shipping"], [/\bwhats ?app\b/, "whatsapp"], [/\bcontact\b/, "contact"], [/\babout (us|mirasha)\b/, "about"], [/\bfaqs?\b/, "faq"], [/\bshop\b|\ball products\b/, "shop"], [/\bhome ?page\b/, "home"],
 ];
 
 export function orderText(f) {
@@ -28,6 +29,9 @@ export async function basicAnswer(question, ctx) {
   const howTo = /\b(how (do|can|to|does)|policy|can i|is it possible)\b/.test(q);
   const answer = async (text, pages) => ({ text, buttons: await buttons(pages, ctx) });
 
+  if (ctx.role === "admin" && /\b(visitors?|traffic|analytics|website report|visits)\b/.test(q)) {
+    return answer((await visitReport(30)).words.join("\n"), [{ page: "admin_report" }]);
+  }
   if (ctx.role === "admin" && /\b(sales|revenue|low (on|in) stock|low stock|running low|out of stock|dashboard|summary|open requests?|best sell)/.test(q)) {
     const s = await shopStats();
     return answer([`Revenue: ${rupees(s.revenue)} from ${s.orders} orders (average ${rupees(s.averageOrder)}).`, `Orders to handle: ${s.pendingOrders}. Customer requests waiting: ${s.openRequests}.`, s.lowStock.length ? `Low stock:\n${s.lowStock.slice(0, 8).map((v) => `- ${v.name} (${v.label}): ${v.stock} left`).join("\n")}` : "Nothing is low on stock."].join("\n"), [{ page: "admin_dashboard" }, { page: "admin_orders" }, { page: "admin_products" }]);
@@ -39,7 +43,7 @@ export async function basicAnswer(question, ctx) {
       const o = await ownOrder(ctx.user, number);
       if (!o && ctx.role === "admin") {
         const theirs = (await collection("orders").find({})).find((x) => isOrder(x, number));
-        if (theirs) return answer(`${theirs.customer?.name ?? "A customer"}'s order. ${orderText(await orderFacts(theirs)).replace(/^Your (\w+) request/gm, "Their $1 request")}`, [{ page: "admin_orders" }]);
+        if (theirs) return answer(`${theirs.customer?.name ?? "A customer"}'s order. ${orderText(await orderFacts(theirs)).replace(/^Your (.+?) request/gm, "Their $1 request")}`, [{ page: "admin_orders" }]);
       }
       if (!o) return answer("I can't find an order with this number on your account. Please check the number, or look through your orders.", [{ page: "orders" }, { page: "whatsapp" }]);
       return answer(orderText(await orderFacts(o)), [{ page: "order", id: o.orderNumber }, ...(o.shipments?.length ? [{ page: "track_parcel", id: o.orderNumber }] : [])]);

@@ -13,8 +13,10 @@ const OPEN = {
   cart: ["Open my cart", "/cart"],
   checkout: ["Go to checkout", "/checkout"],
   contact: ["Contact us", "/contact"],
+  about: ["About us", "/about"],
+  faq: ["Frequently asked questions", "/faq"],
   policy_shipping: ["Shipping & delivery", "/policies/shipping"],
-  policy_returns: ["Returns & refunds", "/policies/returns"],
+  policy_returns: ["Returns & exchanges", "/policies/returns"],
   policy_privacy: ["Privacy policy", "/policies/privacy"],
   policy_terms: ["Terms of use", "/policies/terms"],
 };
@@ -22,7 +24,7 @@ const OPEN = {
 const ACCOUNT = {
   account: ["My account", "/account#overview"],
   orders: ["Your orders", "/account#orders"],
-  requests: ["Returns & requests", "/account#requests"],
+  requests: ["Help requests", "/account#requests"],
   addresses: ["My addresses", "/account#addresses"],
   saved: ["Saved for later", "/account#wishlist"],
   coupons: ["My coupons", "/account#coupons"],
@@ -31,7 +33,7 @@ const ACCOUNT = {
   security: ["Security & privacy", "/account#security"],
   help: ["Help", "/account#help"],
 };
-const ADMIN = { dashboard: "Dashboard", orders: "Orders", products: "Products", categories: "Categories", offers: "Offers", coupons: "Coupons", popup: "Popup", posts: "Journal", reviews: "Product reviews", customers: "Customers", subscribers: "Subscribers", whatsapp: "WhatsApp", assistant: "AI assistant", settings: "Settings", activity: "Activity log" };
+const ADMIN = { dashboard: "Dashboard", report: "Website report", orders: "Orders", products: "Products", categories: "Categories", offers: "Offers", coupons: "Coupons", popup: "Popup", posts: "Journal", reviews: "Product reviews", customers: "Customers", subscribers: "Subscribers", whatsapp: "WhatsApp", assistant: "AI assistant", settings: "Settings", activity: "Activity log" };
 const WITH_ID = ["product", "product_reviews", "category", "article", "order", "track_parcel"];
 
 export const pagesFor = (role) => [...Object.keys(OPEN), ...Object.keys(ACCOUNT), "sign_in", "whatsapp", ...WITH_ID, ...(role === "admin" ? Object.keys(ADMIN).map((k) => `admin_${k}`) : [])];

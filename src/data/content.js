@@ -11,15 +11,18 @@ export const settings = {
   instagramUrl: "https://www.instagram.com/mirasha.wellness/",
   supportEmail: "diyamonga25@gmail.com",
   supportPhone: "+91 98994 91916",
-  freeShippingAbove: 499,
-  shippingFee: 49,
-  // delivery and return times: empty until the shop fills them in under Settings
+  freeShippingAbove: 799,
+  shippingFee: 69,
+  // the shop's own times, from its policies; empty ones are not shown
   dispatchNote: "",
-  deliveryNote: "",
+  deliveryNote: "Usually delivered in 3-4 working days",
   returnNote: "",
-  returnWindow: "",
-  damageWindow: "",
-  refundTime: "",
+  damageWindow: "24-48 hours",
+  timesGiven: true, // marks that the two times above were filled in once (src/store/seed.js)
+  // on the About page
+  foundedYear: "2026",
+  founderName: "Vatsal Singhal and Diya Monga",
+  googleAnalyticsId: "G-JB814M1VBX", // not a secret, every visitor's browser gets it; only the live address uses it
   popup: {
     active: true, eyebrow: "Welcome to Mirasha", title: "10% off your first order", text: "Use this code when you check out.", code: "WELCOME10",
     button: "Shop now", link: "/shop", image: "", delay: 3, repeat: "daily",
@@ -28,7 +31,7 @@ export const settings = {
 
 export const offers = [
   { title: "Flat 10% off your first order", detail: "Use code WELCOME10 at checkout", code: "WELCOME10", link: "/shop", active: true, order: 1 },
-  { title: "Free delivery on orders above ₹499", detail: "Across India, no code needed", code: "", link: "/shop", active: true, order: 2 },
+  { title: "Free delivery on orders above ₹799", detail: "Across India, no code needed", code: "", link: "/shop", active: true, order: 2 },
   { title: "Save up to 35% with combos", detail: "Curated bundles for every goal", code: "", link: "/offers", active: true, order: 3 },
   { title: "Extra 15% off when you buy any 3", detail: "Use code TRIO15", code: "TRIO15", link: "/shop", active: true, order: 4 },
   { title: "₹200 off on orders above ₹1,999", detail: "Use code FLAT200", code: "FLAT200", link: "/shop", active: true, order: 5 },

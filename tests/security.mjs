@@ -107,7 +107,7 @@ const burst = await many(30, () => order());
 ok("nobody can flood the shop with orders", count(burst, 429) >= 15, burst.map((x) => x.status));
 const eves = (await call("eve", "GET", "/account/orders")).body.orders[0]._id;
 await register("mal", "mal@test.test", "9811100003");
-ok("someone else's order stays closed", (await call("mal", "GET", `/account/orders/${eves}`)).status === 404 && (await call("mal", "POST", `/account/orders/${eves}/requests`, { type: "cancel" })).status === 404);
+ok("someone else's order stays closed", (await call("mal", "GET", `/account/orders/${eves}`)).status === 404 && (await call("mal", "POST", `/account/orders/${eves}/requests`, { type: "help", message: "x" })).status === 404);
 
 // ---------- odd questions ----------
 const odd = await Promise.all(["q=a&q=b", "sort=__proto__", "sort=constructor", "category=a&category=b", "limit=-1", "limit=x", `q=${"a ".repeat(4000)}`].map((q) => call("", "GET", `/products?${q}`)));

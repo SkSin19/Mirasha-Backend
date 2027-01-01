@@ -59,7 +59,7 @@ export const FIELDS = [
   { key: "precautions", field: "precautions", name: "Precautions", ...list },
   { key: "certifications", field: "certifications", name: "Certifications", help: "For example: Lab Tested", ...list },
   {
-    key: "faq", field: "faq", name: "Questions and answers", help: "Write Q: and the question, then A: and the answer on the next line",
+    key: "faq", field: "faq", name: "Frequently asked questions", help: "Write Q: and the question, then A: and the answer on the next line",
     type: multi.type,
     encode: (v) => (v ?? []).filter((f) => f?.q).map((f) => `Q: ${line(f.q)}\nA: ${String(f.a ?? "").trim()}`).join("\n\n"),
     decode: decodeFaq,

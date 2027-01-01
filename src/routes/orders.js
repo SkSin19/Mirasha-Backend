@@ -16,7 +16,7 @@ const fail = (status, message) => Object.assign(new Error(message), { status });
 
 async function shippingRules() {
   const s = (await collection("settings").findOne({ key: "site" })) ?? {};
-  return { freeAbove: s.freeShippingAbove ?? 499, fee: s.shippingFee ?? 49 };
+  return { freeAbove: s.freeShippingAbove ?? 799, fee: s.shippingFee ?? 69 };
 }
 
 const savingOf = (coupon, subtotal) => (coupon.type === "flat" ? Math.min(coupon.value, subtotal) : Math.round((subtotal * coupon.value) / 100));

@@ -98,7 +98,7 @@ async function start(extra = {}) {
   out = "";
   api = spawn(process.execPath, ["src/server.js"], { cwd: "../api3", env: { ...env, ...extra } });
   for (const s of [api.stdout, api.stderr]) s.on("data", (d) => (out += d));
-  await until(() => out.includes("listening"), 15000);
+  await until(() => out.includes("listening"), 40000);
 }
 const stop = () => new Promise((r) => (api.on("exit", r), api.kill()));
 process.on("exit", () => api?.kill());

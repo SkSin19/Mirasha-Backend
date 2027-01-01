@@ -17,11 +17,13 @@ import authRoutes from "./routes/auth.js";
 import contentRoutes from "./routes/content.js";
 import adminRoutes from "./routes/admin.js";
 import chatRoutes from "./routes/chat.js";
+import visitRoutes from "./routes/visits.js";
 import newsletterRoutes from "./routes/newsletter.js";
 import shopifyRoutes, { shopifyWebhook } from "./routes/shopify.js";
 import { shopifyEnabled } from "./shopify.js";
 import { verifyWebhook, whatsappEnabled, whatsappWebhook } from "./whatsapp.js";
 import { renumberOrders } from "./orders.js";
+import { saveVisits } from "./visits.js";
 import { startSync } from "./shopify-sync.js";
 import { notFound, errorHandler } from "./middleware/error.js";
 
@@ -62,6 +64,7 @@ app.use("/api", accountRoutes);
 app.use("/api", contentRoutes);
 app.use("/api", chatRoutes);
 app.use("/api", newsletterRoutes);
+app.use("/api", visitRoutes);
 app.use("/api", adminRoutes);
 
 app.use(notFound);
@@ -79,3 +82,9 @@ const server = app.listen(PORT, () => console.log(`[api] listening on http://loc
 // and a request sent at that very moment fails.
 server.keepAliveTimeout = 65_000;
 server.headersTimeout = 66_000;
+// The host stops the server for every update. What was counted in the last half minute is saved first.
+process.once("SIGTERM", () => {
+  setTimeout(() => process.exit(0), 5000).unref();
+  server.close();
+  saveVisits().finally(() => process.exit(0));
+});

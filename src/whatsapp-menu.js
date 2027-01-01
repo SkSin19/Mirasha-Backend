@@ -31,8 +31,8 @@ const NEEDS = [
 ];
 // topic -> the entry of ./ai/site-guide.js that answers it
 const TOPICS = [
-  ["delivery", "Delivery", "Areas, charges and time", "Shipping policy"], ["returns", "Returns and refunds", "What can be returned, and how", "Returns and refunds policy"], ["cancel", "Cancel an order", "Until it has been shipped", "Cancelling an order"],
-  ["damaged", "Damaged or wrong item", "We replace it", "Returning or replacing"], ["payment", "Payment", "Ways to pay, and safety", "Payment methods"], ["coupons", "Coupons", "Where to find and use them", "Coupons and offers"],
+  ["delivery", "Delivery", "Areas, charges and time", "Shipping policy"], ["returns", "Returns and exchanges", "What we do and don't accept", "Cancellation, return"], ["cancel", "Cancel an order", "Is it possible?", "Cancelling or changing"],
+  ["damaged", "Damaged or wrong item", "How to get an exchange", "Damaged or wrong"], ["payment", "Payment", "Ways to pay, and safety", "Payment methods"], ["coupons", "Coupons", "Where to find and use them", "Coupons and offers"],
   ["ordering", "How to order", "Step by step", "How to place an order"], ["account", "Account and sign-in", "Password, details, addresses", "Creating an account"],
 ];
 
@@ -163,8 +163,7 @@ export async function order(user, number) {
   if (!o) return { text: "I can't find an order with this number for your WhatsApp number.", buttons: [{ id: "orders", title: "My orders" }, PERSON, MENU] };
   const f = await orderFacts(o);
   const url = o.shipments?.findLast((s) => /^https?:\/\//.test(s.url ?? ""))?.url;
-  const can = [f.can_ask_to_cancel && "cancel it", f.can_ask_to_return && "return it"].filter(Boolean).join(" or ");
-  const text = `${plain(orderText(f))}${can ? `\n\nTo ${can}, open the order at ${page("/account#orders")}` : ""}`;
+  const text = `${plain(orderText(f))}${f.can_report_damaged_or_wrong_item ? `\n\nSomething damaged or wrong? Tell us in the order: ${page("/account#orders")}` : ""}`;
   return url ? { text, link: { title: "Track parcel", url }, footer: HINT } : { text, buttons: [{ id: "help", title: "Help with an order" }, PERSON, MENU] };
 }
 

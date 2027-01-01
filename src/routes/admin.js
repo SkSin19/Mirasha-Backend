@@ -11,6 +11,7 @@ import { REVENUE_STATUSES, shopStats } from "../stats.js";
 import { deleteReview, setReviewStatus } from "../reviews.js";
 import { compare, keepCurrent, noteEdit, pullChanges, pullProduct, pushAll, pushDelete, pushEdit, pushNew, schedulePull, setSyncEnabled, syncEnabled } from "../shopify-sync.js";
 import { checked, clean, text } from "../validate.js";
+import { visitReport } from "../visits.js";
 import { perVisitor } from "../limits.js";
 import { listChats, openChat, replyAs, setHuman } from "../whatsapp.js";
 
@@ -37,6 +38,10 @@ router.get("/admin/stats", async (_req, res) => {
   res.json({ store: storeKind(), ...(await shopStats()) });
 });
 
+router.get("/admin/report", async (req, res) => {
+  res.json(await visitReport(Number(req.query.days)));
+});
+
 // ---------- orders ----------
 
 router.get("/admin/orders", async (req, res) => {
@@ -58,7 +63,7 @@ router.patch("/admin/orders/:id", async (req, res) => {
     set.status = req.body.status;
     set.timeline = [...(order.timeline ?? []), { status: req.body.status, at: new Date().toISOString(), by: req.user.email }];
   }
-  // answer to a customer's cancel / return / help request
+  // answer to a customer's report or question
   if (req.body?.request) {
     const { id, status, reply } = req.body.request;
     if (!["open", "accepted", "declined", "done"].includes(status)) throw fail(400, "Unknown answer");

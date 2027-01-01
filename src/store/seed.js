@@ -34,6 +34,8 @@ export async function addNewSettings() {
   const col = collection("settings");
   const saved = await col.findOne({ key: "site" });
   const missing = Object.fromEntries(Object.entries(settings).filter(([k]) => saved && saved[k] === undefined));
+  // these two existed but were empty until the shop gave its times; only the first time, so an admin can empty them again
+  if (missing.timesGiven) for (const k of ["deliveryNote", "damageWindow"]) if (!String(saved[k] ?? "").trim()) missing[k] = settings[k];
   if (Object.keys(missing).length) await col.updateOne({ key: "site" }, missing);
 }
 

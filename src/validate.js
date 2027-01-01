@@ -154,8 +154,9 @@ const SAVED = {
   settings: {
     siteName: line, domain: line, whatsappNumber: matching(30, /^\+?[\d\s-]+$/, "please enter digits only."), whatsappMessage: str(1000), instagramUrl: matching(500, /^https:\/\//i, "please use an address that starts with https://"),
     supportEmail: matching(254, /^[^\s@<>"]+@[^\s@<>"]+$/, "please enter an email address."), supportPhone: line, freeShippingAbove: money, shippingFee: money,
-    dispatchNote: str(500), deliveryNote: str(500), returnNote: str(500), returnWindow: line, damageWindow: line, refundTime: line, supportHours: line, businessName: line, businessAddress: str(1000), gstin: line, fssai: line,
-    grievanceOfficer: str(1000), googleVerification: str(500), bingVerification: str(500),
+    dispatchNote: str(500), deliveryNote: str(500), returnNote: str(500), damageWindow: line, supportHours: line, businessName: line, businessAddress: str(1000), gstin: line, fssai: line,
+    foundedYear: matching(4, /^(19|20)\d\d$/, "please enter the year, like 2026."), founderName: line,
+    grievanceOfficer: str(1000), googleVerification: str(500), googleAnalyticsId: matching(20, /^G-[A-Z0-9]{4,16}$/, "please enter the ID that starts with G-"), googleBusinessUrl: matching(500, /^https:\/\/((www\.)?google\.[a-z.]{2,6}\/maps|maps\.google\.[a-z.]{2,6}|maps\.app\.goo\.gl|share\.google|g\.page)([/?]|$)/i, "please use the Share link of the profile, not the page where you manage it."), bingVerification: str(500),
     popup: (v, name) => (v === null ? null : row({ active: bool, eyebrow: line, title: line, text: str(2000), image: media, button: line, link, code: str(60), delay: num(0, 60), repeat: oneOf("daily", "always", "once") })(v, name)),
   },
 };
