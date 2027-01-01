@@ -25,6 +25,7 @@ import { verifyWebhook, whatsappEnabled, whatsappWebhook } from "./whatsapp.js";
 import { renumberOrders } from "./orders.js";
 import { saveVisits } from "./visits.js";
 import { startSync } from "./shopify-sync.js";
+import { startWhitePhotos } from "./white-photos.js";
 import { notFound, errorHandler } from "./middleware/error.js";
 
 secret(); // stops here when the live server has no JWT_SECRET, not at the first sign-in
@@ -77,6 +78,7 @@ await adoptCategoryText();
 await ensureAdminAccounts();
 await renumberOrders();
 startSync();
+startWhitePhotos();
 const server = app.listen(PORT, () => console.log(`[api] listening on http://localhost:${PORT} (store: ${storeKind()}, checkout: ${shopifyEnabled() ? "shopify" : "internal"}, whatsapp: ${whatsappEnabled() ? "on" : "off"})`));
 // Hosts and the website reuse open connections. Node's default closes them after 5 idle seconds,
 // and a request sent at that very moment fails.

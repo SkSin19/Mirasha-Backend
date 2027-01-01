@@ -69,9 +69,9 @@ createServer((req,res)=>{ let b=""; req.on("data",d=>b+=d).on("end",()=>{ res.se
   if(req.url.startsWith("/admin")&&req.headers["x-shopify-access-token"]!=="T"){res.statusCode=401;return res.end("{}");}
   const {query,variables}=JSON.parse(b); try{res.end(JSON.stringify({data:exec(query,variables??{},req.url.startsWith("/admin"))}));}catch(e){bad.push("mock: "+e.stack);res.end(JSON.stringify({errors:[{message:e.message}]}));} });}).listen(4199);
 
-createServer((req,res)=>{ const at=req.headers["x-mirasha-time"]; pings.push(req.url==="/revalidate"&&req.headers["x-mirasha-signature"]===createHmac("sha256","test-panel").update("revalidate:"+at).digest("hex")); res.end("{}"); }).listen(4197);
+let whitePhoto=""; createServer((req,res)=>{ if(req.method==="HEAD"){ if(whitePhoto&&req.url===whitePhoto)res.setHeader("content-type","image/jpeg"); return res.end(); } const at=req.headers["x-mirasha-time"]; pings.push(req.url==="/revalidate"&&req.headers["x-mirasha-signature"]===createHmac("sha256","test-panel").update("revalidate:"+at).digest("hex")); res.end("{}"); }).listen(4197);
 rmSync("../api/.data",{recursive:true,force:true});
-const api=spawn(process.execPath,["src/server.js"],{cwd:"../api",env:{...process.env,PORT:process.env.KEEP||"4198",MONGODB_URI:"",JWT_SECRET:"test-secret-test-secret-test-secret",ADMIN_ACCOUNTS:"a@test.test:Testpass123",ADMIN_EMAILS:"",SHOPIFY_STORE_DOMAIN:"http://localhost:4199",SHOPIFY_STOREFRONT_TOKEN:"x",SHOPIFY_CLIENT_ID:"cid",SHOPIFY_CLIENT_SECRET:"sec",SHOPIFY_WEBHOOK_SECRET:"wh",SHOPIFY_PULL_DELAY_MS:"100",ADMIN_PATH:"test-panel",OTP_TEST:"true",PUBLIC_API_URL:"https://api.test",PUBLIC_SITE_URL:process.env.KEEP?"http://localhost:3100":"http://localhost:4197"}});
+const api=spawn(process.execPath,["src/server.js"],{cwd:"../api",env:{...process.env,PORT:process.env.KEEP||"4198",MONGODB_URI:"",JWT_SECRET:"test-secret-test-secret-test-secret",ADMIN_ACCOUNTS:"a@test.test:Testpass123",ADMIN_EMAILS:"",SHOPIFY_STORE_DOMAIN:"http://localhost:4199",SHOPIFY_STOREFRONT_TOKEN:"x",SHOPIFY_CLIENT_ID:"cid",SHOPIFY_CLIENT_SECRET:"sec",SHOPIFY_WEBHOOK_SECRET:"wh",SHOPIFY_PULL_DELAY_MS:"100",WHITE_PHOTOS_CHECK_MS:"400",ADMIN_PATH:"test-panel",OTP_TEST:"true",PUBLIC_API_URL:"https://api.test",PUBLIC_SITE_URL:process.env.KEEP?"http://localhost:3100":"http://localhost:4197"}});
 let out="",failed=0; api.stdout.on("data",d=>(process.env.KEEP&&appendFileSync("api.log",String(d)),out+=d)); api.stderr.on("data",d=>(process.env.KEEP&&appendFileSync("api.log",String(d)),out+=d));
 const finish=(c)=>{api.kill();process.exit(c)}; if(!process.env.KEEP)setTimeout(()=>{console.log("TIMEOUT",out.slice(-1500));finish(1)},110000);
 const wait=(ms)=>new Promise(r=>setTimeout(r,ms));
@@ -267,6 +267,15 @@ r=(await call("GET","/settings")).b.settings; ok("popup hidden while its coupon 
 ok("policies come from Shopify",(await call("GET","/policies")).b.policies.privacy.title==="Privacy policy");
 scopes=[...scopes,"read_orders","read_fulfillments"]; await call("GET","/admin/shopify/compare"); ok("order notifications register themselves once allowed",hooks.some(h=>h.topic==="ORDERS_CREATE")&&hooks.some(h=>h.topic==="FULFILLMENTS_UPDATE")&&new Set(hooks.map(h=>h.topic)).size===hooks.length,hooks.length);
 // outage + off/on
+// photos on a white background: only once the website has them, and then in Shopify too
+{ const w=(await items()).find(p=>p._id!==G._id&&p.isActive!==false&&/^\/products\/[a-z0-9-]+\.jpg$/.test(p.images?.[0]??"")&&byHandle(p.slug)); const old=w.images[0], path=old.replace("/products/","/products/white/"), others=async()=>(await items()).filter(p=>p._id!==w._id&&![old,path].includes(p.images?.[0])).map(p=>`${p.slug} ${p.images?.join()}`).sort().join("|"), rest=await others(); const pinged=pings.length;
+ok("white photo not online yet: the old one stays",(await prod(w.slug)).images.join()===old);
+whitePhoto=path; for(let i=0;i<30&&(await prod(w.slug)).images[0]!==path;i++) await wait(300); await wait(900);
+ok("white photo online: the product moves to it",(await prod(w.slug)).images.join()===path,(await prod(w.slug)).images);
+ok("Shopify gets the white photo from the website",byHandle(w.slug).files?.map(f=>f.originalSource).join()===`http://localhost:4197${path}`,byHandle(w.slug).files);
+await notify("products/update"); ok("and doesn't send it back as a copy",(await prod(w.slug)).images.join()===path);
+ok("products with another photo keep it",(await others())===rest,{rest,now:await others()});
+ok("website told to refresh after the photos",pings.length>pinged&&pings.at(-1)); }
 down=true; await notify("products/update"); down=false; const cnt=(await items()).length; ok("Shopify outage hides nothing",(await items()).filter(p=>p.isActive===false).length===1&&cnt>10);
 await call("PUT","/admin/shopify/sync",{enabled:false}); sg.title="While off"; await notify("products/update"); ok("sync off: nothing changes",(await prod(G.slug)).name==="Shopify name"); await call("PUT","/admin/shopify/sync",{enabled:true}); await wait(500); ok("back on: shown as a difference, not applied",(await prod(G.slug)).name==="Shopify name"&&(await call("GET","/admin/shopify/compare")).b.rows.find(x=>x.id===G._id).differences.some(d=>d.what==="Name")&&hooks.length===19,{h:hooks.length});
 
